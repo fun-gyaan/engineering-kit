@@ -14,3 +14,7 @@ Planned for the next release: the rules, governor, hooks and setup themselves (t
 ## Use and contributions
 
 Free to use under the MIT licence (see `LICENSE`). Contributions are welcome through pull requests; the maintainer reviews and merges them.
+
+## About
+
+Created and maintained by [Vishal Kumar](https://thevishalkumar.com) under [fun-gyaan](https://fungyaan.com).
