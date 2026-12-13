@@ -9,7 +9,17 @@ How software gets built here, by people and by coding agents: one set of rules, 
 - Git hooks and CI templates.
 - A one-time setup per machine; after it, agents take over development and testing.
 
-Planned for the next release: the rules, governor, hooks and setup themselves (this repository holds only this README and the licence so far), then commands for reviewing code.
+## Code review
+
+`review/REVIEW.md` is the review guide for any reviewer, person or agent. To run it from a coding agent:
+
+- Claude Code: copy `.claude/commands/review.md` into your project's or your home `.claude/commands/`, then run `/review [base...head | PR number]`.
+- Codex: copy `codex/prompts/review.md` into `~/.codex/prompts/`, then run `/prompts:review`.
+- Any other agent that reads `AGENTS.md`: ask it to review the change by following `review/REVIEW.md`.
+
+## Planned for the next release
+
+The agent rules, the governor, the hooks and CI templates, and a one-time setup that also installs the review entry points for each agent.
 
 ## Use and contributions
 
