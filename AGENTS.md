@@ -30,8 +30,11 @@ DeliveryLead            (read-only pacer beside the chain: reads bus, notes, Gov
 - Machine capacity = min(CPU-based cap, RAM-based cap), minimum 1.
   - CPU cap = (cores x 2) x headroom, headroom = (100 - cpu% - reserve%) / 100
   - RAM cap = effective free RAM MB / agent_mb, effective free = host free RAM - sum of heavy lease reserves
-- Defaults (governor.py DEFAULTS and config.json): reserve CPU 20%, `agent_mb` 600 (price of every running agent, principal or worker), `heavy_mb` 4096 (reserved per heavy lease; one typecheck or test run needs about 4 GB).
-- Heavy lease: before a heavy step (kinds `typecheck`, `test`, `build`, `install`, `docker-build`, `restore`, `make-start`, `seed`) an agent takes a lease with `governor.py heavy acquire <kind>:<name>` and releases it after, also on failure. A lease is granted when none is held (floor of one heavy step), or when effective free RAM >= heavy_mb; it is denied in shrink or emergency, when Docker VM free < docker_shrink_mb, and for Docker kinds (`docker-build`, `restore`, `make-start`, `seed`) when another Docker-kind lease is held or Docker VM free < docker_freeze_mb. Lease memory has two counts. Admission (new spawns and new leases) is conservative: reserves = leases x heavy_mb - min(heavy_mb, max(0, highest host free at grant - host free now)), so at most one heavy_mb of observed growth is credited and a later lease always keeps its full reserve. The stop test is generous: used = min(sum over live leases of min(heavy_mb, max(0, host free at that lease's grant - host free now)), max(0, highest host free at grant - host free now)), so a heavy step's own growth never stops a light worker. In emergency (host free RAM < agent_mb) no lease is granted or renewed, even for a holder; release always works. Leases expire after heavy_ttl_s.
+- Defaults (governor.py DEFAULTS and config.json): reserve CPU 20%, `agent_mb` 600 (price of every running agent, principal or worker), `heavy_mb` 4096 (reserved per heavy lease). Both are starting values and bounds: the Governor sizes them from what it observes, so nobody retunes them by hand.
+  - Agent price: the RSS of every `claude` process and its descendants, divided by live agents + 1 (the session), kept within `agent_min_mb` 100 and `agent_max_mb` 1000. It is measured at most once a minute and only while no heavy lease is held (a heavy step's processes are Claude descendants with their own reserve); a change under 10% is ignored; `agent_mb` stands until the first measurement. The learned price is the agent_mb of every rule below.
+  - Heavy reserve: set per lease at grant from its learning key, the kind plus the first two dash-separated parts of the name (`test:my-app-claim` learns as `test:my-app`): the highest of the key's last 5 peak growths plus `learn_margin_pct` 25%, within `heavy_min_mb` 512 and `heavy_mb`; `heavy_mb` while the key has no history. A lease's peak growth is host free at grant minus the lowest host free read while it is held; it teaches its key at release (CLI or SubagentStop) when at least 3 readings fell inside it and no other lease ended while it was held (that lease's freed memory would hide this one's growth); an expired lease teaches nothing.
+  - `status` shows the agent price (learned or config, the measured value, the bounds) and every learned key with its reserve and peaks; governor.log has a `learn` line for every learned value and every lease too short to learn from.
+- Heavy lease: before a heavy step (kinds `typecheck`, `test`, `build`, `install`, `docker-build`, `restore`, `make-start`, `seed`) an agent takes a lease with `governor.py heavy acquire <kind>:<name>` and releases it after, also on failure. A lease is granted when none is held (floor of one heavy step), or when effective free RAM >= its reserve; it is denied in shrink or emergency, when Docker VM free < docker_shrink_mb, and for Docker kinds (`docker-build`, `restore`, `make-start`, `seed`) when another Docker-kind lease is held or Docker VM free < docker_freeze_mb. Lease memory has two counts. Admission (new spawns and new leases) is conservative: reserves = sum of lease reserves - min(reserve of the lease granted at the highest host free, max(0, highest host free at grant - host free now)), so at most one lease's reserve of observed growth is credited and a later lease always keeps its full reserve. The stop test is generous: used = min(sum over live leases of min(that lease's reserve, max(0, host free at that lease's grant - host free now)), max(0, highest host free at grant - host free now)), so a heavy step's own growth never stops a light worker. In emergency (host free RAM < agent_mb) no lease is granted or renewed, even for a holder; release always works. Leases expire after heavy_ttl_s.
 - Staleness: an agent silent (no tool call) for stale_agent_s and holding no lease is not counted; its next tool call makes it live again. Records drop after 6 x stale_agent_s of silence or on SubagentStop.
 - Never performs task work. Only allocates, scales, and stops.
 
@@ -131,7 +134,7 @@ The bus is `.triad/bus.jsonl` in the project root. One JSON object per line:
 - Local services: `services.json` in `GOVERNOR_DIR` lists the local services the Governor tracks; see `services.example.json` in the kit's `governor/` directory for the format.
 - CLI (`python3 ~/.claude/governor/governor.py ...`):
   - `pre`, `start`, `stop`: hook entry points (JSON event on stdin).
-  - `status`: vitals, capacity, leases, agents. `reset`: clear state.
+  - `status`: vitals, capacity, leases, learned agent price and heavy reserves, agents. `reset`: clear counts and leases; learned values stay.
   - `heavy acquire <kind>:<name>`: exit 0 granted or renewed, 1 denied (wait 30 s, 60 s, 120 s and retry, about 10 min cap, or do the step later), 2 usage error. Name it by repo or worktree, e.g. `typecheck:my-app`.
   - `heavy release <kind>:<name>`: exit 0 always. The exact release or status command (`python3` or `/usr/bin/python3` prefix, the governor path, one line, nothing chained) is allowed even under GOVERNOR STOP.
   - `heavy status`: show leases.
@@ -145,8 +148,12 @@ The bus is `.triad/bus.jsonl` in the project root. One JSON object per line:
 | Key | Default | Meaning |
 |---|---|---|
 | reserve_cpu_pct | 20 | CPU % kept free in the CPU cap |
-| agent_mb | 600 | RAM price of every running agent; drives capacity, freeze/shrink tests, emergency |
-| heavy_mb | 4096 | RAM reserved per heavy lease, shrinking as the step's real usage shows |
+| agent_mb | 600 | Starting RAM price of every running agent, until measured; the price drives capacity, freeze/shrink tests, emergency |
+| agent_min_mb | 100 | Lower bound of the learned agent price |
+| agent_max_mb | 1000 | Upper bound of the learned agent price |
+| heavy_mb | 4096 | Starting RAM reserve per heavy lease and upper bound of the learned reserve; credited back as the step's real usage shows |
+| heavy_min_mb | 512 | Floor of the learned heavy reserve |
+| learn_margin_pct | 25 | Safety margin on a key's learned peak growth |
 | heavy_ttl_s | 3600 | Lease lifetime (renew resets it) |
 | freeze_cpu_pct | 60 | CPU % at or above which no worker spawns |
 | shrink_cpu_pct | 85 | CPU % above which no new spawns or leases are admitted (CPU never stops an agent) |

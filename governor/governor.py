@@ -21,6 +21,7 @@ so a governor bug never blocks Claude Code.
 import copy
 import fcntl
 import json
+import math
 import os
 import re
 import sys
@@ -39,8 +40,12 @@ TEAMS = ("product", "dev", "qa")
 SEVERITY = {"allow": 0, "freeze": 1, "shrink": 2, "emergency": 3}
 DEFAULTS = {
     "reserve_cpu_pct": 20,         # CPU % kept free in the CPU cap
-    "agent_mb": 600,               # RAM price of every running agent; drives capacity, freeze/shrink tests, emergency
-    "heavy_mb": 4096,              # RAM reserved per heavy lease, shrinking as the step's real usage shows in host free
+    "agent_mb": 600,               # starting RAM price of every running agent, until a measurement replaces it
+    "agent_min_mb": 100,           # bounds of the learned agent price (Claude process tree RSS per live agent)
+    "agent_max_mb": 1000,
+    "heavy_mb": 4096,              # starting RAM reserve per heavy lease and upper bound of the learned reserve
+    "heavy_min_mb": 512,           # floor of the learned heavy reserve
+    "learn_margin_pct": 25,        # safety margin on the learned heavy peak
     "heavy_ttl_s": 3600,           # lease lifetime (renew resets it); frees a dead holder's reserve, never stops anyone
     "freeze_cpu_pct": 60,          # CPU % at or above which no worker spawns (admission only)
     "shrink_cpu_pct": 85,          # CPU % above which no new spawns or leases (admission only)
@@ -52,7 +57,7 @@ DEFAULTS = {
     "docker_shrink_mb": 512,       # Docker VM free below this: no heavy leases at all
 }
 STATE_KEYS = ("running", "reserved", "leases", "pending_holder", "vitals", "docker", "last_raw", "effective",
-              "raw_t", "stop_last_raw", "stop_effective", "stop_raw_t", "priority_pending", "needs")
+              "raw_t", "stop_last_raw", "stop_effective", "stop_raw_t", "priority_pending", "needs", "learned")
 HEAVY_KINDS = ("typecheck", "test", "build", "install", "docker-build", "restore", "make-start", "seed")
 DOCKER_KINDS = ("docker-build", "restore", "make-start", "seed")
 LABEL_RE = re.compile(r"(%s):[A-Za-z0-9._/-]{1,80}" % "|".join(re.escape(k) for k in HEAVY_KINDS))
@@ -61,6 +66,10 @@ NEED_RE = re.compile(r"governor\.py\s+service\s+need\s+([A-Za-z0-9._-]+)\s+([A-Z
 BYPASS_RE = re.compile(r"[ \t]*(?:/usr/bin/)?python3[ \t]+(\S+)[ \t]+heavy[ \t]+(release|status)([ \t]+[A-Za-z0-9._/:-]+)?[ \t]*")
 PENDING_MAX = 50
 HYSTERESIS_MAX_AGE_S = 60
+AGENT_MEASURE_S = 60      # agent price is measured at most this often, and only while no heavy lease is held
+LEARN_MIN_SAMPLES = 3     # a lease teaches its peak only when this many readings fell inside its life
+LEARN_PEAKS = 5           # the reserve follows the highest of the last this-many peaks per key
+LEARN_KEYS_MAX = 50
 BYPASS_PATHS = {os.path.realpath(os.path.expanduser("~/.claude/governor/governor.py")), os.path.realpath(__file__)}
 
 
@@ -205,25 +214,155 @@ def docker_free_mb(st, cfg):
 
 # ---------- leases ----------
 
+def lease_mb(l, cfg):
+    """RAM reserved for one lease: the learned reserve fixed at grant (heavy_mb for leases without one)."""
+    r = l.get("reserve")
+    if not good_num(r):
+        return cfg["heavy_mb"]
+    return min(cfg["heavy_mb"], max(min(cfg["heavy_min_mb"], cfg["heavy_mb"]), r))
+
+
+def good_num(v):
+    """A finite, non-negative number (bool and JSON NaN/Infinity are not)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+
+def learn_key(label):
+    """Kind plus the first two dash-separated parts of the name: test:my-app-claim -> test:my-app."""
+    kind, _, name = label.partition(":")
+    return kind + ":" + "-".join(name.split("-")[:2])
+
+
+def heavy_reserve(st, cfg, key):
+    """Reserve for a new lease: highest recent peak growth of its key plus the margin, within [heavy_min_mb, heavy_mb];
+    heavy_mb while the key has no history."""
+    peaks = st["learned"]["heavy"].get(key, {}).get("peaks")
+    if not peaks:
+        return cfg["heavy_mb"]
+    return round(min(cfg["heavy_mb"], max(cfg["heavy_min_mb"], max(peaks) * (1 + cfg["learn_margin_pct"] / 100))))
+
+
+def sample_leases(st, cfg, host):
+    """Track each lease's peak growth (host free at grant minus host free now) on every reading."""
+    if host is None:
+        return
+    t = now()
+    for l in st["leases"].values():
+        if l.get("free_at") is None:
+            continue
+        l["peak"] = max(l.get("peak", 0.0), l["free_at"] - host)
+        if t - l.get("sample_t", l["t0"]) >= cfg["vitals_cache_s"]:
+            l["samples"], l["sample_t"] = l.get("samples", 0) + 1, t
+
+
+def learn_from_lease(st, cfg, label, lease):
+    """At release: record the lease's peak growth for its key and log the reserve change.
+    ponytail: host free is machine-wide, so other work moving at the same time blurs the peak; the margin,
+    max-of-recent-peaks and the heavy_mb bound absorb it; a lease another lease ended during teaches nothing,
+    since that lease's freed memory would hide this one's growth. Never raises: release must always work."""
+    try:
+        la = st["learned"]
+        overlap = la.get("release_t", 0) > lease.get("t0", lease["t"])
+        la["release_t"] = now()
+        n, peak = lease.get("samples", 0), lease.get("peak")
+        if overlap:
+            log(f"learn skip {label}: another lease ended while it was held")
+            return
+        if not good_num(n) or n < LEARN_MIN_SAMPLES:
+            log(f"learn skip {label}: {n} readings during the lease (needs {LEARN_MIN_SAMPLES})")
+            return
+        if peak is None:
+            log(f"learn skip {label}: no peak recorded")
+            return
+        if not isinstance(peak, (int, float)) or not math.isfinite(peak):
+            log(f"learn skip {label}: bad peak {peak!r}")
+            return
+        learn_peak(st, cfg, label, n, peak)
+    except Exception as e:
+        log(f"ERROR learn {label}: {e!r}, nothing learned")
+
+
+def learn_peak(st, cfg, label, n, peak):
+    key = learn_key(label)
+    before = heavy_reserve(st, cfg, key)
+    h = st["learned"]["heavy"]
+    entry = h.setdefault(key, {"peaks": [], "t": 0})
+    entry["peaks"] = (entry["peaks"] + [round(max(0.0, peak))])[-LEARN_PEAKS:]
+    entry["t"] = now()
+    while len(h) > LEARN_KEYS_MAX:
+        h.pop(min(h, key=lambda k: h[k]["t"]))
+    after = heavy_reserve(st, cfg, key)
+    log(f"learn heavy {key} peak={entry['peaks'][-1]}MB samples={n} reserve {before}->{after}MB")
+
+
+def agent_rss_mb():
+    """RSS in MB of every process named claude plus all its descendants (MCP servers, shells); None if ps fails."""
+    try:
+        import subprocess
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,rss=,comm="], capture_output=True, text=True, timeout=3).stdout
+        procs = {}
+        for line in out.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) == 4:
+                procs[int(parts[0])] = (int(parts[1]), int(parts[2]), os.path.basename(parts[3]))
+        total = 0
+        for pid, (ppid, rss, comm) in procs.items():
+            p, hops = pid, 0
+            while p in procs and hops < 64:
+                if procs[p][2] == "claude":
+                    total += rss
+                    break
+                p, hops = procs[p][0], hops + 1
+        return total / 1024 if total else None
+    except Exception:
+        return None
+
+
+def learn_agent_price(st, cfg):
+    """Price every agent at the measured Claude RSS per live agent (+1 for the session), within
+    [agent_min_mb, agent_max_mb]. Measured while no lease is held (a heavy step's processes are Claude descendants
+    and already have their reserve); a change under 10% is ignored; config agent_mb stands until a measurement."""
+    la = st["learned"]
+    if not st["leases"] and now() - la.get("agent_t", 0) >= AGENT_MEASURE_S:
+        la["agent_t"] = now()
+        total = agent_rss_mb()
+        if total is not None:
+            n = len(live(st, cfg)) + 1
+            per = total / n
+            new = round(min(cfg["agent_max_mb"], max(cfg["agent_min_mb"], per)))
+            old = la.get("agent_mb")
+            la["agent_measured"] = round(per)
+            if old is None or abs(new - old) >= 0.1 * old:
+                la["agent_mb"] = new
+                log(f"learn agent_mb {old if old is not None else 'config ' + str(cfg['agent_mb'])}->{new}MB "
+                    f"(Claude RSS {total:.0f}MB over {n} agents)")
+    if isinstance(la.get("agent_mb"), (int, float)):
+        cfg["agent_mb"] = min(cfg["agent_max_mb"], max(cfg["agent_min_mb"], la["agent_mb"]))
+
+
 def used_within_leases(st, cfg, host):
     """STOP test: RAM live leases have already taken from host free (generous; it only avoids needless stops):
-    min(sum over leases of min(heavy_mb, max(0, free_at_i - host)), max(0, max(free_at) - host)).
+    min(sum over leases of min(reserve_i, max(0, free_at_i - host)), max(0, max(free_at) - host)).
     The first term credits each lease only with the drop since its own grant (a drop before a grant is not
     that lease's use); the second counts one shared drop once, never once per lease."""
-    marks = [l["free_at"] for l in st["leases"].values() if l.get("free_at") is not None]
+    marks = [(l["free_at"], lease_mb(l, cfg)) for l in st["leases"].values() if l.get("free_at") is not None]
     if host is None or not marks:
         return 0.0
-    per_lease = sum(min(cfg["heavy_mb"], max(0.0, m - host)) for m in marks)
-    return min(per_lease, max(0.0, max(marks) - host))
+    per_lease = sum(min(r, max(0.0, m - host)) for m, r in marks)
+    return min(per_lease, max(0.0, max(m for m, _ in marks) - host))
 
 
 def reserved_mb(st, cfg, host):
     """ADMISSION (new spawns and leases): RAM still to come for all live leases, conservative.
-    At most one heavy_mb of observed growth is credited: n x heavy_mb - min(heavy_mb, max(0, max(free_at) - host)),
-    so a lease granted later always keeps its full reserve whatever an earlier lease's step does."""
-    marks = [l["free_at"] for l in st["leases"].values() if l.get("free_at") is not None]
-    used = min(cfg["heavy_mb"], max(0.0, max(marks) - host)) if host is not None and marks else 0.0
-    return len(st["leases"]) * cfg["heavy_mb"] - used
+    At most one lease's reserve of observed growth is credited, that of the lease granted at the highest host free:
+    sum(reserve_i) - min(reserve_first, max(0, max(free_at) - host)), so a lease granted later always keeps its
+    full reserve whatever an earlier lease's step does."""
+    marks = [(l["free_at"], lease_mb(l, cfg)) for l in st["leases"].values() if l.get("free_at") is not None]
+    total = sum(lease_mb(l, cfg) for l in st["leases"].values())
+    if host is None or not marks:
+        return total
+    top, top_r = max(marks)
+    return total - min(top_r, max(0.0, top - host))
 
 
 def holds_lease(st, aid):
@@ -279,6 +418,7 @@ def normalize(st):
     st.setdefault("pending_holder", {})
     st.setdefault("priority_pending", {})
     st.setdefault("needs", {})
+    st.setdefault("learned", {})
     for key in [k for k in st if k not in STATE_KEYS]:
         st.pop(key)
     st["pending_holder"] = {k: v for k, v in st["pending_holder"].items() if isinstance(v, dict)}
@@ -290,6 +430,29 @@ def normalize(st):
     st["needs"] = {svc: {lab: n for lab, n in labs.items() if isinstance(n, dict) and isinstance(n.get("t"), (int, float))}
                    for svc, labs in st["needs"].items() if svc in SERVICES and isinstance(labs, dict)}
     num = (int, float)
+    la = st["learned"] if isinstance(st["learned"], dict) else {}
+    if not isinstance(st["learned"], dict):
+        log(f"ERROR state.json bad learned {st['learned']!r}, reset")
+    st["learned"] = {}
+    for k, v in la.items():
+        if k in ("agent_mb", "agent_measured", "agent_t", "release_t") and good_num(v):
+            st["learned"][k] = v
+        elif k != "heavy":
+            log(f"ERROR state.json bad learned {k}={v!r}, dropped")
+    heavy = la.get("heavy", {})
+    if not isinstance(heavy, dict):
+        log(f"ERROR state.json bad learned heavy={heavy!r}, dropped")
+        heavy = {}
+    st["learned"]["heavy"] = {}
+    for k, v in heavy.items():
+        if not (isinstance(v, dict) and isinstance(v.get("peaks"), list) and good_num(v.get("t", 0))):
+            log(f"ERROR state.json bad learned heavy {k}={v!r}, dropped")
+            continue
+        peaks = [p for p in v["peaks"] if good_num(p)]
+        if len(peaks) != len(v["peaks"]):
+            log(f"ERROR state.json bad peaks for {k} {v['peaks']!r}, kept {peaks}")
+        if peaks:
+            st["learned"]["heavy"][k] = {"peaks": peaks[-LEARN_PEAKS:], "t": v.get("t", 0)}
     checks = {k: (lambda v: v in SEVERITY) for k in ("last_raw", "effective", "stop_last_raw", "stop_effective")}
     checks.update({k: (lambda v: isinstance(v, num)) for k in ("raw_t", "stop_raw_t")})
     checks["vitals"] = lambda v: (isinstance(v, dict) and isinstance(v.get("t"), num) and isinstance(v.get("cpu"), num)
@@ -308,9 +471,12 @@ def normalize(st):
         r["team"], r["worker"], float(r["t"])
     for label, l in st["leases"].items():
         l["kind"], l["holder"], float(l["t"])
-        if not isinstance(l.get("free_at"), (int, float, type(None))):
+        if l.get("free_at") is not None and not good_num(l["free_at"]):
             log(f"ERROR state.json bad free_at {l['free_at']!r} for lease {label}, reset to unknown")
             l["free_at"] = None
+        for k in ("reserve", "peak", "samples", "sample_t"):
+            if k in l and not good_num(l[k]):
+                log(f"ERROR state.json bad {k} {l.pop(k)!r} for lease {label}, dropped")
 
 
 def cleanup(st, cfg):
@@ -319,6 +485,7 @@ def cleanup(st, cfg):
     for label in [k for k, l in st["leases"].items() if t - l["t"] > cfg["heavy_ttl_s"]]:
         lease = st["leases"].pop(label)
         log(f"lease expired {label} holder {lease['holder']}")
+        st["learned"]["release_t"] = t  # its end can hide the growth of leases held meanwhile
     running = st["running"]
     for aid in [a for a, r in running.items() if t - r["last_seen"] > 6 * cfg["stale_agent_s"] and not holds_lease(st, a)]:
         log(f"drop stale agent {aid} ({running[aid]['type']}) - silent {t - running[aid]['last_seen']:.0f}s")
@@ -359,6 +526,7 @@ def keep_set(st, cfg, cap):
 
 def snapshot(st, cfg):
     cpu, host = read_vitals(st, cfg)
+    sample_leases(st, cfg, host)
     dfree = docker_free_mb(st, cfg)
     n = len(live(st, cfg))  # principals load the machine too, not only workers
     res = reserved_mb(st, cfg, host)
@@ -507,8 +675,9 @@ def on_start(ev, st, cfg):
 def on_stop(ev, st, cfg):
     aid = ev.get("agent_id") or ""
     for label in [k for k, l in st["leases"].items() if l["holder"] == aid]:
-        st["leases"].pop(label)
+        lease = st["leases"].pop(label)
         log(f"lease released on stop {label} holder {aid}")
+        learn_from_lease(st, cfg, label, lease)
     for label in [k for k, h in st["pending_holder"].items() if h.get("aid") == aid]:
         st["pending_holder"].pop(label)
     for labs in st["needs"].values():
@@ -662,6 +831,7 @@ def heavy(args, st, cfg):
             log(f"lease release {label} unknown")
             return 0
         log(f"lease release {label} holder {lease['holder']}")
+        learn_from_lease(st, cfg, label, lease)
         return 0
     if sub != "acquire" or not LABEL_RE.fullmatch(label):
         sys.stderr.write("usage: governor.py heavy acquire|release <kind>:<name> | heavy status\n"
@@ -685,6 +855,7 @@ def heavy(args, st, cfg):
         return 0
     kind = label.split(":", 1)[0]
     held = len(st["leases"])
+    reserve = heavy_reserve(st, cfg, learn_key(label))
     dock = s["docker"]
     reason = None
     # Priority lane: while a priority request was denied recently, other new leases wait (held ones are never revoked).
@@ -699,8 +870,8 @@ def heavy(args, st, cfg):
         reason = "another docker-kind lease held"
     elif kind in DOCKER_KINDS and dock is not None and dock < cfg["docker_freeze_mb"]:
         reason = f"docker free {dock:.0f}MB < {cfg['docker_freeze_mb']}MB"
-    elif held and (s["eff"] is None or s["eff"] < cfg["heavy_mb"]):
-        reason = f"effective free {mb(s['eff'])}MB < heavy_mb {cfg['heavy_mb']} with {held} held"
+    elif held and (s["eff"] is None or s["eff"] < reserve):
+        reason = f"effective free {mb(s['eff'])}MB < reserve {reserve}MB with {held} held"
     if reason:
         if prio:
             st["priority_pending"][label] = t
@@ -711,8 +882,8 @@ def heavy(args, st, cfg):
         return 1
     st["priority_pending"].pop(label, None)
     holder = pending["aid"] if pending and pending.get("aid") in st["running"] else "session"
-    st["leases"][label] = {"kind": kind, "t": t, "t0": t, "holder": holder, "free_at": s["host"]}
-    log(f"lease grant {label} holder {holder} held={held + 1} host={mb(s['host'])} docker={mb(dock)} state={s['state']}")
+    st["leases"][label] = {"kind": kind, "t": t, "t0": t, "holder": holder, "free_at": s["host"], "reserve": reserve}
+    log(f"lease grant {label} holder {holder} held={held + 1} host={mb(s['host'])} docker={mb(dock)} state={s['state']} reserve={reserve}MB")
     print(f"heavy ok {label}")
     return 0
 
@@ -722,7 +893,7 @@ def heavy_status(st, cfg):
     _, host = read_vitals(st, cfg)
     for label, l in st["leases"].items():
         print(f"  lease {label} holder {l['holder']} age {t - l['t0']:.0f}s ttl_left {cfg['heavy_ttl_s'] - (t - l['t']):.0f}s "
-              f"free_at {mb(l.get('free_at'))}MB")
+              f"free_at {mb(l.get('free_at'))}MB reserve {lease_mb(l, cfg)}MB peak {mb(l.get('peak'))}MB")
     if st["leases"]:
         print(f"  leases reserve {reserved_mb(st, cfg, host):.0f}MB total (admission count)")
     else:
@@ -739,6 +910,12 @@ def status(st, cfg):
     prefixes = read_priority()
     print("  priority " + (" ".join(prefixes) if prefixes else "none")
           + "".join(f"  waiting {k} {now() - v:.0f}s" for k, v in st["priority_pending"].items()))
+    la = st["learned"]
+    print(f"  agent price {cfg['agent_mb']:.0f}MB (" + (f"learned, measured {la.get('agent_measured', 0)}MB per agent"
+          if "agent_mb" in la else "config, not measured yet") + f"; bounds {cfg['agent_min_mb']}-{cfg['agent_max_mb']}MB)")
+    print(f"  heavy reserve {cfg['heavy_mb']}MB until learned (floor {cfg['heavy_min_mb']}MB, margin {cfg['learn_margin_pct']}%)"
+          + "".join(f"; {k} {heavy_reserve(st, cfg, k)}MB (peaks {' '.join(map(str, v['peaks']))})"
+                    for k, v in sorted(la["heavy"].items())))
     for aid, r in st["running"].items():
         tag = " stale" if is_stale(st, cfg, aid, r) else ""
         print(f"  - {r['type']} {aid} {now() - r['start']:.0f}s, last seen {now() - r['last_seen']:.0f}s ago{tag}")
@@ -780,13 +957,14 @@ def main(argv, stdin):
                 st = json.load(f)
         except (OSError, ValueError):
             st = {}
-        if cmd == "reset":
-            st = {}
+        if cmd == "reset":  # clears counts, keeps what was learned
+            st = {"learned": st.get("learned")} if isinstance(st, dict) else {}
         try:
             if not isinstance(st, dict):
                 raise TypeError(f"state is {type(st).__name__}")
             normalize(st)
             cleanup(st, cfg)
+            learn_agent_price(st, cfg)
         except (AttributeError, TypeError, KeyError, ValueError) as e:  # wrong-shaped state: reset once
             log(f"ERROR state.json wrong shape ({e!r}), reset")
             st = {}

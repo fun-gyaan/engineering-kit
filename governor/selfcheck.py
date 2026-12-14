@@ -40,6 +40,8 @@ g.read_vitals = lambda st, cfg: (V["cpu"], V["host"])
 g.docker_free_mb = lambda st, cfg: V["docker"]
 SVC = {}  # fake running services {name: MB}
 g.service_usage = lambda: dict(SVC)
+RSS = [None]  # fake Claude process-tree RSS in MB (None: not measurable, config agent_mb stands)
+g.agent_rss_mb = lambda: RSS[0]
 LIVE_GOV = "python3 ~/.claude/governor/governor.py"
 
 
@@ -57,6 +59,7 @@ def reset(cpu=10.0, host=12000.0, docker=4000.0):
             os.remove(f)
     V.update(cpu=cpu, host=host, docker=docker)
     SVC.clear()
+    RSS[0] = None
     CLOCK[0] += 10
 
 
@@ -942,6 +945,158 @@ def _():
     assert len(held) == 2 and not any(held), held
 
 
+def run_lease(label, drop, readings=3, release=True, aid=None):
+    """Grant label at the current host free, take `readings` readings 3 s apart with host free `drop` MB lower,
+    then restore host free and release (by the CLI, or by SubagentStop of aid)."""
+    base = V["host"]
+    code = acquire_as(aid, "dev-worker", label) if aid else heavy("acquire", label)[0]
+    assert code == 0, (label, code)
+    V["host"] = base - drop
+    for _ in range(readings):
+        tick(3)
+        pre()
+    V["host"] = base
+    if release:
+        stop(aid) if aid else heavy("release", label)
+
+
+@case("51 heavy learning: a released lease teaches its peak plus margin to its kind and name prefix")
+def _():
+    reset(host=12000)
+    run_lease("test:my-app-claim", 1500)
+    assert "learn heavy test:my-app peak=1500MB samples=3 reserve 4096->1875MB" in log(), log()
+    assert heavy("acquire", "test:my-app-other")[0] == 0
+    assert re.search(r"lease grant test:my-app-other .* reserve=1875MB", log()), log()
+    assert state()["leases"]["test:my-app-other"]["reserve"] == 1875
+    out = call("status")[1]
+    assert "test:my-app 1875MB (peaks 1500)" in out and "reserve 1875MB" in out, out
+    heavy("acquire", "typecheck:my-app-claim")  # another kind keeps the starting value
+    assert re.search(r"lease grant typecheck:my-app-claim .* reserve=4096MB", log()), log()
+    heavy("release", "test:my-app-other")
+    heavy("release", "typecheck:my-app-claim")
+
+
+@case("52 heavy learning: too few readings teach nothing; floor heavy_min_mb and bound heavy_mb hold; highest recent peak wins")
+def _():
+    reset(host=12000)
+    run_lease("test:a", 300, readings=2)
+    assert "learn skip test:a: 2 readings" in log() and "learn heavy" not in log(), log()
+    run_lease("test:a", 100)
+    assert "learn heavy test:a peak=100MB samples=3 reserve 4096->512MB" in log(), log()
+    run_lease("test:a", 2000)
+    assert "reserve 512->2500MB" in log(), log()
+    run_lease("test:a", 200)
+    assert "reserve 2500->2500MB" in log(), log()  # the higher recent peak still sets the reserve
+    run_lease("test:b", 6000)
+    assert "learn heavy test:b peak=6000MB samples=3 reserve 4096->4096MB" in log(), log()
+    for _ in range(5):
+        run_lease("test:a", 100)
+    assert "reserve 2500->512MB" in log(), log()  # 2000 dropped out of the last 5 peaks
+    assert state()["learned"]["heavy"]["test:a"]["peaks"] == [100] * 5
+
+
+@case("53 heavy learning: admission and reserves use the learned reserve; a SubagentStop release teaches too")
+def _():
+    reset(host=12000)
+    start("P1", "dev")
+    start("W1", "dev-worker")
+    run_lease("test:small-repo", 800, aid="W1")
+    assert "lease released on stop test:small-repo" in log() and "learn heavy test:small-repo peak=800MB" in log(), log()
+    assert heavy("acquire", "build:big")[0] == 0  # unlearned: reserve 4096
+    V["host"] = 9000  # build:big grew 3000: reserved 1096
+    settle()
+    code, out = heavy("acquire", "test:small-repo-2")
+    assert code == 0 and re.search(r"lease grant test:small-repo-2 .* reserve=1000MB", log()), (out, log())
+    res = g.reserved_mb(state(), g.load_config(), 9000)
+    assert res == 4096 + 1000 - 3000, res  # the later lease keeps its full learned reserve
+    used = g.used_within_leases(state(), g.load_config(), 8500)
+    assert used == 3500, used  # build:big 3500 + small-repo-2 500, capped by the shared drop 3500
+    heavy("release", "test:small-repo-2")
+    heavy("release", "build:big")
+    # one lease held: a second is admitted when effective free covers its learned reserve, even under heavy_mb
+    reset(host=12000)
+    run_lease("test:small-repo", 800)
+    heavy("acquire", "build:big")
+    V["host"] = 3500  # growth 8500 credited up to build:big's 4096: reserved 0, effective 3500
+    settle()
+    code, out = heavy("acquire", "test:small-repo-3")
+    assert code == 0, (code, out)
+    heavy("release", "test:small-repo-3")
+    code, out = heavy("acquire", "test:unlearned")
+    assert code == 1 and "effective free 3500MB < reserve 4096MB with 1 held" in out, out
+
+
+@case("54 agent price: learned from Claude RSS per live agent (+1 session), bounded, 10% hysteresis, kept while a lease runs")
+def _():
+    reset(host=12000)
+    start("P1", "dev")
+    start("W1", "dev-worker")
+    RSS[0] = None
+    tick(61)
+    pre()
+    assert "agent price 600MB (config, not measured yet" in call("status")[1]
+    RSS[0] = 900.0  # 3 agents -> 300
+    tick(61)
+    pre()
+    assert "learn agent_mb config 600->300MB (Claude RSS 900MB over 3 agents)" in log(), log()
+    out = call("status")[1]
+    assert "agent price 300MB (learned, measured 300MB per agent; bounds 100-1000MB)" in out, out
+    RSS[0] = 960.0  # 320: under 10% change, kept at 300
+    tick(61)
+    pre()
+    assert state()["learned"]["agent_mb"] == 300 and state()["learned"]["agent_measured"] == 320
+    RSS[0] = 30.0  # floor
+    tick(30)
+    pre()
+    assert state()["learned"]["agent_mb"] == 300  # measured at most once a minute
+    tick(31)
+    pre()
+    assert "learn agent_mb 300->100MB" in log(), log()
+    heavy("acquire", "test:x")
+    RSS[0] = 9000.0  # a heavy step's processes would inflate it: not measured while a lease is held
+    tick(61)
+    pre()
+    assert state()["learned"]["agent_mb"] == 100
+    heavy("release", "test:x")
+    tick(61)
+    pre()
+    assert "learn agent_mb 100->1000MB" in log(), log()  # bound agent_max_mb
+    RSS[0] = None  # not measurable: the last learned price stays
+    tick(61)
+    pre()
+    assert state()["learned"]["agent_mb"] == 1000
+
+
+@case("55 agent price drives freeze and emergency; reset keeps what was learned; bad learned state is cleaned")
+def _():
+    reset(host=2000)
+    start("P1", "dev")
+    start("W1", "dev-worker")
+    settle()
+    code, err = spawn("P1", "dev", "dev-worker")
+    assert code == 2 and "freeze" in err, err  # config 600: freeze below 2 x 2 x 600 = 2400
+    RSS[0] = 900.0
+    tick(61)
+    settle()
+    code, err = spawn("P1", "dev", "dev-worker")
+    assert code == 0, err  # learned 300: freeze only below 1200
+    V["host"] = 250
+    settle()
+    code, err = pre("W1", "dev-worker")
+    assert code == 2 and "emergency" in err, err  # emergency below the learned price (300)
+    V["host"] = 2000
+    call("reset")
+    st = state()
+    assert st["learned"]["agent_mb"] == 300 and st["running"] == {}, st
+    with open(g.STATE, "w") as f:
+        json.dump({"learned": {"agent_mb": "x", "heavy": {"test:a": {"peaks": [1000, "y"], "t": 1}, "test:b": 5}}}, f)
+    RSS[0] = None
+    out = call("status")[1]
+    st = state()
+    assert "agent_mb" not in st["learned"] and st["learned"]["heavy"] == {"test:a": {"peaks": [1000], "t": 1}}, st
+    assert "test:a 1250MB (peaks 1000)" in out, out
+
+
 @case("49 no services.json: no services, service need exits 2, status exits 0; unreadable JSON logs an ERROR")
 def _():
     reset()
@@ -987,6 +1142,86 @@ def _():
         assert "'stops0' left out" in log() and "'empty' left out" in log(), log()
     finally:
         g.SERVICES, g.SERVICES_FILE = keep, path
+
+
+def edit_lease(label, **fields):
+    with open(g.STATE) as f:
+        st = json.load(f)
+    st["leases"][label].update(fields)
+    with open(g.STATE, "w") as f:
+        json.dump(st, f)  # writes NaN/Infinity tokens, which json.load accepts
+
+
+@case("56 corrupt lease numbers (Infinity, NaN, negative) are dropped and logged; release and SubagentStop still work")
+def _():
+    reset(host=12000)
+    heavy("acquire", "test:x-y")
+    edit_lease("test:x-y", free_at=float("inf"))
+    for _ in range(4):
+        tick(3)
+        call("status")
+    assert "bad free_at inf for lease test:x-y, reset to unknown" in log(), log()
+    heavy("release", "test:x-y")
+    assert not state()["leases"] and "ERROR learn" not in log() and "Overflow" not in log(), log()
+    heavy("acquire", "test:x-y")
+    edit_lease("test:x-y", peak=float("inf"), samples=float("nan"), reserve=-1000000, sample_t=-5)
+    out = call("status")[1]
+    for bad in ("bad peak inf", "bad samples nan", "bad reserve -1000000", "bad sample_t -5"):
+        assert bad in log(), (bad, log())
+    assert "reserved 4096MB" in out, out
+    heavy("release", "test:x-y")
+    assert not state()["leases"], state()["leases"]
+    start("W1", "dev-worker")
+    acquire_as("W1", "dev-worker", "test:w-1")
+    edit_lease("test:w-1", peak=float("inf"), samples=5)
+    stop("W1")
+    st = state()
+    assert not st["leases"] and "W1" not in st["running"], st
+    assert "learn skip test:w-1: no peak recorded" in log() and "learn heavy test:w-1" not in log(), log()
+    tick()
+    lease = {"kind": "test", "t": CLOCK[0], "t0": CLOCK[0], "holder": "s", "samples": 5, "peak": float("inf")}
+    g.learn_from_lease(st, g.load_config(), "test:z", lease)  # must not raise
+    assert "learn skip test:z: bad peak inf" in log(), log()
+
+
+@case("57 lease reserve clamps to [min(heavy_min_mb, heavy_mb), heavy_mb]; bad learned values are dropped and logged")
+def _():
+    reset(host=12000)
+    cfg = g.load_config()
+    assert [g.lease_mb({"reserve": r}, cfg) for r in (0, 10, 2000, 10 ** 9, -5, float("nan"))] == [512, 512, 2000, 4096, 4096, 4096]
+    assert g.lease_mb({"reserve": 10}, dict(cfg, heavy_min_mb=8000)) == 4096
+    heavy("acquire", "test:x-y")
+    edit_lease("test:x-y", reserve=10)
+    out = call("status")[1]
+    assert "reserved 512MB" in out and "effective free 11488MB" in out, out
+    heavy("release", "test:x-y")
+    with open(g.STATE, "w") as f:
+        json.dump({"learned": {"agent_mb": float("nan"), "agent_t": float("nan"), "agent_measured": -3,
+                               "heavy": {"test:a": {"peaks": [float("nan"), 1000, -7], "t": 1},
+                                         "test:b": {"peaks": [float("inf")], "t": 1},
+                                         "test:c": {"peaks": [800], "t": float("inf")}}}}, f)
+    call("status")
+    st = state()
+    assert st["learned"]["heavy"] == {"test:a": {"peaks": [1000], "t": 1}}, st["learned"]
+    assert "agent_mb" not in st["learned"] and "agent_measured" not in st["learned"], st["learned"]
+    for bad in ("bad learned agent_mb=nan", "bad learned agent_t=nan", "bad learned agent_measured=-3",
+                "bad peaks for test:a", "bad peaks for test:b", "bad learned heavy test:c"):
+        assert bad in log(), (bad, log())
+
+
+@case("58 a lease another lease ended during teaches nothing")
+def _():
+    reset(host=12000)
+    heavy("acquire", "test:long-one")
+    run_lease("test:short-two", 1000)
+    assert "learn heavy test:short-two peak=1000MB" in log(), log()
+    V["host"] = 10000
+    for _ in range(3):
+        tick(3)
+        pre()
+    heavy("release", "test:long-one")
+    assert "learn skip test:long-one: another lease ended while it was held" in log(), log()
+    assert "test:long-one" not in state()["learned"]["heavy"]
 
 
 print(f"selfcheck: {len(PASSED)}/{len(PASSED)} passed ({CANDIDATE})")
