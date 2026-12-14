@@ -5,18 +5,21 @@
 
 Runs against a temp GOVERNOR_DIR (never the live state). Exits 0 only if every case passes.
 """
+import atexit
 import contextlib
 import importlib.util
 import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
 CANDIDATE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "governor.py"))
 TMP = tempfile.mkdtemp(prefix="governor-selfcheck-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # the temp dir goes on every exit, pass or fail
 os.environ["GOVERNOR_DIR"] = TMP
 os.cpu_count = lambda: 8  # fake cores 8
 

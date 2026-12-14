@@ -3,8 +3,10 @@
 
   python3 delivery-check-test.py [path/to/delivery-check.py]   exit 0 only if every case passes
 """
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,7 @@ import time
 
 HOOK = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "delivery-check.py"))
 TMP = os.path.realpath(tempfile.mkdtemp(prefix="delivery-check-test-"))
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # the temp dir goes on every exit, pass or fail
 GOV = os.path.join(TMP, "gov")
 STATE = os.path.join(TMP, "state.json")
 os.makedirs(GOV)
