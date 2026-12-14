@@ -75,3 +75,13 @@ One line per finding, most severe first:
 ```
 
 Then what you ran (commands, test counts, screenshots), what you could not check and why, and the verdict: **approve** or **request changes**. With no findings, say so plainly and list what you checked.
+
+## 11. Several pull requests at once
+
+A change that spans repositories (a service and its client, an API and its nginx route) arrives as one pull request per repository. Review them as one change:
+
+- Read every pull request's diff before judging any of them.
+- Review the contract between them once, against every side: endpoint, payload, setting names, queue, route, who may call what. A side that does not match is a finding on the pull request that is wrong.
+- Check the order they ship in, and that each one is safe on its own if the others land later or not at all.
+- Report each pull request separately in the format of section 10, with its own verdict. A finding in one does not block another it does not touch.
+

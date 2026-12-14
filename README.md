@@ -41,17 +41,19 @@ Start work in Claude Code with `/triad <feature request>`.
 
 `review/REVIEW.md` is the review guide for any reviewer, person or agent. To run it from a coding agent:
 
-- Claude Code: run `/review [base...head | PR number | path]` (installed by `setup.sh`, or copy `.claude/commands/review.md` into your project's or your home `.claude/commands/`).
-- Codex: run `/prompts:review [base...head | PR number | path]` (installed by `setup.sh`, or copy `codex/prompts/review.md` into `~/.codex/prompts/`).
+- Claude Code: run `/review [base...head | PR number | owner/repo#number | path] ...` (installed by `setup.sh`, or copy `.claude/commands/review.md` into your project's or your home `.claude/commands/`).
+- Codex: run `/prompts:review [base...head | PR number | owner/repo#number | path] ...` (installed by `setup.sh`, or copy `codex/prompts/review.md` into `~/.codex/prompts/`).
 - Any other agent that reads `AGENTS.md`: ask it to review the change by following `review/REVIEW.md`.
 
-With no argument it reviews the current branch against the branch it merges into. Examples:
+With no argument it reviews the current branch against the branch it merges into. Name several changes to review them together, with a verdict for each (section 11 of the guide). Examples:
 
 ```
 /review                         # the current branch against the branch it merges into
 /review main...feature/invoices # every commit on feature/invoices that main does not have
 /review 42                      # pull request #42
 /review src/billing/            # the changes under one path
+/review 42 43                   # two pull requests in this repository, reviewed together
+/review acme/api#42 acme/web#17 # one change across two repositories: the contract between them, a verdict for each
 /prompts:review 42              # the same, from Codex
 ```
 
@@ -59,6 +61,7 @@ From any other agent:
 
 ```
 Review pull request #42 by following review/REVIEW.md in the engineering-kit. You did not write it. Report in the guide's format and end with the verdict.
+Review acme/api#42 and acme/web#17 together by following section 11 of review/REVIEW.md in the engineering-kit. You did not write them. Give a verdict for each.
 ```
 
 The review ends in one verdict, **approve** or **request changes**; any finding requests changes.
