@@ -66,4 +66,4 @@ Free to use under the MIT licence (see `LICENSE`). Contributions are welcome thr
 
 ## About
 
-Created and maintained by [Vishal Kumar](https://thevishalkumar.com) under [fun-gyaan](https://fungyaan.com).
+Created and maintained by [Vishal Kumar](https://thevishalkumar.com). I write about engineering at [funGyaan](https://fungyaan.com).
