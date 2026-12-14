@@ -36,7 +36,8 @@ PRIORITY = os.path.join(HERE, "priority")
 SERVICES_FILE = os.path.join(HERE, "services.json")
 PRIORITY_WAIT_S = 600  # a denied priority request holds non-priority leases back this long
 
-TEAMS = ("product", "dev", "qa")
+TEAMS = ("product", "dev", "qa", "integrator")
+LOG_MAX_BYTES = 5 * 1024 * 1024  # governor.log rolls to governor.log.1 past this size
 SEVERITY = {"allow": 0, "freeze": 1, "shrink": 2, "emergency": 3}
 DEFAULTS = {
     "reserve_cpu_pct": 20,         # CPU % kept free in the CPU cap
@@ -88,6 +89,14 @@ def load_config():
 
 
 def log(msg):
+    try:
+        if os.path.getsize(LOG) > LOG_MAX_BYTES:
+            with open(LOG + ".rotate.lock", "a") as lk:  # one rotation at a time; the size is read again inside
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                if os.path.getsize(LOG) > LOG_MAX_BYTES:
+                    os.replace(LOG, LOG + ".1")
+    except OSError:
+        pass
     with open(LOG, "a") as f:
         f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
 

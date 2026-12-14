@@ -4,18 +4,20 @@ How software gets built here, by people and by coding agents: one set of rules, 
 
 ## What it holds
 
-- Agent rules: a product, dev and QA flow with an independent review, quality gates, end-to-end checks through the UI as a real user, and documentation standards.
+- Agent rules: a product, dev, QA and integrator flow with a review before every handoff, quality gates, end-to-end checks through the UI as a real user, and documentation standards.
 - A resource governor that lets several agents work in parallel without exhausting the machine.
 - A delivery lead that holds every agent to its estimate and re-plans after every loop.
+- An integrator that folds, pushes and keeps the release page current while the next win is in QA.
+- A retro after every release that turns repeated review findings into agent rules.
 - A one-time setup per machine; after it, agents take over development and testing.
 
 ## Layout
 
-- `AGENTS.md`: the rules every agent follows: the Product, Dev and QA roles, the Delivery Lead, the Resource Governor, local services, the shared bus, the fresh-stack loop, pausing before destroying, the delivery strategy and the documentation rule.
-- `agents/`: Claude Code agent briefs for the principals (`product`, `dev`, `qa`), their workers and the `delivery-lead`.
-- `skills/triad/`: the `/triad` orchestrator that runs Product, Dev and QA on a feature request.
-- `governor/`: the Resource Governor (`governor.py`), its self-check (`selfcheck.py`), limits (`config.json`) and an example list of local services (`services.example.json`).
-- `hooks/`: the delivery-check hook, which has the main session run the Delivery Lead after every loop, and its self-check.
+- `AGENTS.md`: the rules every agent follows: the Product, Dev, QA and Integrator roles, the Delivery Lead, the Resource Governor, local services, the shared bus, the fresh-stack loop, pausing before destroying, the delivery strategy and the documentation rule.
+- `agents/`: Claude Code agent briefs for the principals (`product`, `dev`, `qa`, `integrator`), their workers and the `delivery-lead`.
+- `skills/triad/`: the `/triad` orchestrator that runs Product, Dev, QA and the Integrator on a feature request.
+- `governor/`: the Resource Governor (`governor.py`), its reference (`README.md`), its self-check (`selfcheck.py`), limits (`config.json`) and an example list of local services (`services.example.json`).
+- `hooks/`: the delivery-check hook, which has the session running the triad run the Delivery Lead after every loop, and the bus-stamp hook, which adds a timestamp to every new bus line; each with its self-check.
 - `tests/`: a self-check for `setup.sh` that runs it into temp homes.
 - `review/`, `.claude/commands/`, `codex/prompts/`: the code review guide and its entry points.
 
@@ -30,6 +32,8 @@ Run once per machine (needs `python3`; `psutil` lets the Governor read free memo
 It installs `AGENTS.md`, the agents, the triad skill, the Governor and the hooks under `~/.claude/`, the review entry points for Claude Code and Codex, adds `@~/.claude/AGENTS.md` to `~/.claude/CLAUDE.md`, and registers the hooks in `~/.claude/settings.json`. A changed file is kept as `<file>.bak` before it is replaced; `config.json` and `services.json` are never overwritten. It ends by running both self-checks.
 
 Then list the local services your agents use (databases, search, dev servers) in `~/.claude/governor/services.json`, in the format of `governor/services.example.json`: each service has `containers` (Docker names, or a prefix ending in `-`) or `port` (a dev server's listening port), the `repo` where its commands run, its own `stop` and `start` commands, and optionally `stops`, every service its stop command takes down. The Governor uses it to tell agents which running services no live agent needs.
+
+Set `TZ` in the environment Claude Code runs in to the team's agreed time zone; ETAs and bus timestamps use it.
 
 Start work in Claude Code with `/triad <feature request>`.
 
@@ -46,6 +50,7 @@ Start work in Claude Code with `/triad <feature request>`.
 ```
 python3 governor/selfcheck.py
 python3 hooks/delivery-check-test.py
+python3 hooks/bus-stamp-test.py
 bash tests/setup-test.sh
 ```
 

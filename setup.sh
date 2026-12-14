@@ -29,10 +29,10 @@ echo "Installing into $CLAUDE"
 put "$KIT/AGENTS.md" "$CLAUDE/AGENTS.md"
 for f in "$KIT"/agents/*.md; do put "$f" "$CLAUDE/agents/$(basename "$f")"; done
 put "$KIT/skills/triad/SKILL.md" "$CLAUDE/skills/triad/SKILL.md"
-for f in governor.py selfcheck.py services.example.json; do put "$KIT/governor/$f" "$CLAUDE/governor/$f"; done
+for f in governor.py selfcheck.py services.example.json README.md; do put "$KIT/governor/$f" "$CLAUDE/governor/$f"; done
 put_once "$KIT/governor/config.json" "$CLAUDE/governor/config.json"
 [ -e "$CLAUDE/governor/services.json" ] || echo '{}' > "$CLAUDE/governor/services.json"
-for f in delivery-check.py delivery-check-test.py; do put "$KIT/hooks/$f" "$CLAUDE/hooks/$f"; done
+for f in delivery-check.py delivery-check-test.py bus-stamp.py bus-stamp-test.py; do put "$KIT/hooks/$f" "$CLAUDE/hooks/$f"; done
 put "$KIT/.claude/commands/review.md" "$CLAUDE/commands/review.md"
 put "$KIT/codex/prompts/review.md" "$HOME/.codex/prompts/review.md"
 
@@ -60,21 +60,27 @@ dc = 'python3 "$HOME/.claude/hooks/delivery-check.py"'
 # matcher such as "Bash" does not stand in for the kit's hook.
 GOV = r"governor/governor\.py[\"']?\s+%s\s*$"
 DC = r"hooks/delivery-check\.py[\"']?\s*$"
+bs = 'python3 "$HOME/.claude/hooks/bus-stamp.py"'
+BS = r"hooks/bus-stamp\.py[\"']?\s*$"
+BS_MATCH = "Edit|Write|Bash"
 wanted = [("PreToolUse", "*", f"{gov} pre", GOV % "pre"),
           ("SubagentStart", None, f"{gov} start", GOV % "start"),
           ("SubagentStart", None, dc, DC),
           ("SubagentStop", None, f"{gov} stop", GOV % "stop"),
           ("SubagentStop", None, dc, DC),
           ("UserPromptSubmit", None, dc, DC),
-          ("Stop", None, dc, DC)]
+          ("Stop", None, dc, DC),
+          ("PostToolUse", BS_MATCH, bs, BS)]
 hooks = cfg.setdefault("hooks", {})
 for event, matcher, command, pattern in wanted:
     groups = hooks.setdefault(event, [])
-    if any(re.search(pattern, h.get("command", "")) for g in groups if g.get("matcher") in (None, "", "*")
+    # bus-stamp counts under any matcher: a user who narrowed it (e.g. "Edit|Write") keeps their entry.
+    if any(re.search(pattern, h.get("command", "")) for g in groups
+           if g.get("matcher") in (None, "", "*", matcher) or command == bs
            for h in g.get("hooks", [])):
         continue
     entry = {"type": "command", "command": command}
-    if command == dc:
+    if command in (dc, bs):
         entry["timeout"] = 10
     groups.append({"matcher": matcher, "hooks": [entry]} if matcher else {"hooks": [entry]})
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.")
@@ -89,8 +95,9 @@ finally:
         os.remove(tmp)  # only on failure: after os.replace the temp name is gone
 PY
 
-echo "Checking the installed Governor and delivery-check hook"
+echo "Checking the installed Governor, delivery-check and bus-stamp hooks"
 python3 "$CLAUDE/governor/selfcheck.py" "$CLAUDE/governor/governor.py" | tail -1
 python3 "$CLAUDE/hooks/delivery-check-test.py" "$CLAUDE/hooks/delivery-check.py" | tail -1
+python3 "$CLAUDE/hooks/bus-stamp-test.py"
 python3 -c 'import psutil' 2>/dev/null || echo "note: install psutil (python3 -m pip install psutil) so the Governor can read free memory"
 echo "Done. List your local services in $CLAUDE/governor/services.json (format: services.example.json)."

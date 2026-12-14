@@ -172,5 +172,18 @@ def _():
     assert not [f for f in os.listdir(TMP) if f.startswith(".delivery-check.")]
 
 
+@case("10 the check goes only to sessions that run triad agents on the bus; others in the project are left alone")
+def _():
+    fresh()
+    hook("SubagentStart", PROJ["a"], agent_type="qa", agent_id="q", session_id="S")
+    hook("SubagentStart", PROJ["a"], agent_type="Explore", agent_id="e", session_id="T")  # not a triad agent
+    post("a", "REJECT")
+    hook("SubagentStop", PROJ["a"], agent_type="qa", agent_id="q", session_id="S")
+    assert hook("Stop", PROJ["a"], session_id="T") is None
+    assert hook("UserPromptSubmit", PROJ["a"], session_id="T") is None
+    assert blocks(hook("Stop", PROJ["a"], session_id="S"))  # still pending for its owner
+    assert hook("Stop", PROJ["a"], session_id="S") is None
+
+
 print(f"delivery-check-test: {len(PASSED)}/{len(PASSED)} passed ({HOOK})")
 sys.exit(0)  # any failing case raised before this line

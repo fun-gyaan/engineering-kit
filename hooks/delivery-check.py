@@ -3,8 +3,11 @@
 
 SubagentStart, SubagentStop, Stop, UserPromptSubmit (one script, all four events). Scope: the project bus found
 from the hook's cwd (.triad/bus.jsonl in it or a parent); no bus, no check. State is kept per bus.
+  - Owners: a session that starts a product, dev, qa, integrator or delivery-lead agent on a bus owns it
+    (last 5 kept). Only owners get the check at Stop and UserPromptSubmit; other sessions in the project
+    are left alone and the check stays pending for an owner. A bus with no owner yet: any session.
   - A check is due when .triad/bus.jsonl has a new HANDOFF, REJECT or RELEASE line since the last
-    look, or 25 minutes passed since the last check while triad work runs (a live agent or a heavy
+    look, or 15 minutes passed since the last check while triad work runs (a live agent or a heavy
     lease in the Governor state).
   - SubagentStop only records the due check (its output never reaches the main session's model).
   - A delivery-lead run covers only what it could read: SubagentStart records the bus line count and
@@ -27,9 +30,10 @@ import time
 GOV_DIR = os.environ.get("GOVERNOR_DIR") or os.path.expanduser("~/.claude/governor")
 STATE = os.environ.get("DELIVERY_CHECK_STATE") or os.path.join(GOV_DIR, "delivery-check.json")
 GOV_STATE = os.path.join(GOV_DIR, "state.json")
-INTERVAL_S = 25 * 60
+INTERVAL_S = 15 * 60
 STALE_S = 900  # matches the Governor's stale_agent_s default
 LOOP_TYPES = ("HANDOFF", "REJECT", "RELEASE")
+OWNER_TYPES = ("product", "dev", "qa", "integrator", "delivery-lead")  # starting one makes a session a bus owner
 MSG = "DELIVERY CHECK: run the delivery-lead agent now and act on its one change before continuing"
 
 
@@ -118,6 +122,9 @@ def decide(data, event, bus):
     st = {"buses": buses}  # only per-bus state is kept
     b = buses.get(bus) if isinstance(buses.get(bus), dict) else {}
     buses[bus] = b
+    sid = data.get("session_id")
+    if event == "SubagentStart" and sid and (data.get("agent_type") or "") in OWNER_TYPES:
+        b["owners"] = ([o for o in (b.get("owners") or []) if o != sid] + [sid])[-5:]
     if data.get("agent_type") == "delivery-lead" and event in ("SubagentStart", "SubagentStop"):
         runs = b.get("dl_runs") if isinstance(b.get("dl_runs"), dict) else {}
         b["dl_runs"] = runs
@@ -137,16 +144,19 @@ def decide(data, event, bus):
         save(st)
         return None
     if event == "SubagentStart":
+        save(st)
         return None
     reason = evaluate(b, bus)
     if reason:
         b["pending"] = {"reason": reason, "t": time.time()}
     pend = b.get("pending")
     pending = pend.get("reason") if isinstance(pend, dict) else pend
+    owners = b.get("owners") or []
+    mine = not owners or sid in owners  # a bus nobody has claimed yet: any session in the project
     out = None
-    if pending and event == "Stop" and not data.get("agent_id"):
+    if pending and event == "Stop" and not data.get("agent_id") and mine:
         out = {"decision": "block", "reason": f"{MSG} ({pending})."}
-    elif pending and event == "UserPromptSubmit":
+    elif pending and event == "UserPromptSubmit" and mine:
         out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": f"{MSG} ({pending})."}}
     elif reason and event == "SubagentStop":
         out = {"systemMessage": f"{MSG} ({reason})."}  # shown to the user; the model gets it at the next Stop

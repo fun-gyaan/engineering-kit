@@ -1224,5 +1224,32 @@ def _():
     assert "test:long-one" not in state()["learned"]["heavy"]
 
 
+@case("59 integrator is a principal team: admitted like product, dev and qa, may not spawn another agent type")
+def _():
+    reset()
+    code, _ = pre(tool="Agent", subagent_type="integrator")
+    assert code == 0 and "allow principal integrator" in log(), log()
+    start("I1", "integrator")
+    assert state()["running"]["I1"]["worker"] is False, state()["running"]
+    code, out = spawn("I1", "integrator", "general-purpose")
+    assert code != 0 and "integrator must use integrator-worker" in out, (code, out)
+
+
+@case("60 governor.log rolls to governor.log.1 past LOG_MAX_BYTES; the next line starts a fresh log")
+def _():
+    reset()
+    keep = g.LOG_MAX_BYTES
+    try:
+        g.LOG_MAX_BYTES = 200
+        for i in range(12):
+            g.log("x" * 40)
+        assert os.path.exists(g.LOG + ".1") and os.path.getsize(g.LOG) <= 200 + 60, os.path.getsize(g.LOG)
+    finally:
+        g.LOG_MAX_BYTES = keep
+        for f in (g.LOG + ".1", g.LOG + ".rotate.lock"):
+            if os.path.exists(f):
+                os.remove(f)
+
+
 print(f"selfcheck: {len(PASSED)}/{len(PASSED)} passed ({CANDIDATE})")
 sys.exit(0)  # any failing case raised before this line
