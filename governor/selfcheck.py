@@ -338,15 +338,15 @@ def _():
     assert "lease released on stop build:w1 holder W1" in log()
 
 
-@case("13 old-shape state.json (no last_seen) loads and pre runs")
+@case("13 state.json without last_seen loads and pre runs")
 def _():
     reset()
-    old = {"running": {"a9b": {"team": "dev", "type": "dev", "worker": False, "start": CLOCK[0] - 5}},
+    shape = {"running": {"a9b": {"team": "dev", "type": "dev", "worker": False, "start": CLOCK[0] - 5}},
           "reserved": [], "vitals": {"t": 0, "cpu": 0.0, "free_mb": 3990.9}, "last_raw": "emergency",
           "effective": "emergency", "baseline": {"dev": 198.3}, "adj": {"dev": 2},
           "docker": {"t": 0, "free_mb": 5788.7}}
     with open(g.STATE, "w") as f:
-        json.dump(old, f)
+        json.dump(shape, f)
     assert pre("a9b", "dev")[0] == 0
     with open(g.STATE) as f:
         st = json.load(f)
@@ -383,31 +383,31 @@ def _():
         assert word not in src, word
 
 
-@case("17 B2 lease reserve gates admission only: running workers and the holder keep running")
+@case("17 lease reserve gates admission only: running workers and the holder keep running")
 def _():
     reset(host=4000)
     start("P1", "dev")
     start("W1", "dev-worker")
     start("W2", "dev-worker")
     settle()
-    assert acquire_as("W2", "dev-worker", "test:b2") == 0  # floor grant, reserve 4096 > host 4000
+    assert acquire_as("W2", "dev-worker", "test:reserve") == 0  # floor grant, reserve 4096 > host 4000
     for _ in range(4):
         for aid in ("W1", "W2"):
             code, err = pre(aid, "dev-worker")
             assert code == 0, (aid, err)
     code, err = spawn("P1", "dev", "dev-worker")
     assert code == 2 and "shrink" in err, err  # new light spawn waits
-    assert pre("W2", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy release test:b2")[0] == 0
-    assert heavy("release", "test:b2")[0] == 0 and not state()["leases"]
+    assert pre("W2", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy release test:reserve")[0] == 0
+    assert heavy("release", "test:reserve")[0] == 0 and not state()["leases"]
     # host falls to 700 inside the lease's reservation: budgeted, nobody stops
     start("W3", "dev-worker")
-    assert acquire_as("W3", "dev-worker", "test:b2") == 0
+    assert acquire_as("W3", "dev-worker", "test:reserve") == 0
     settle(host=700)
     for aid in ("W3", "W2", "W1"):
         assert pre(aid, "dev-worker")[0] == 0, aid
 
 
-@case("18 B1 bypass rejects newline and CR, accepts /usr/bin/python3")
+@case("18 bypass rejects newline and CR, accepts /usr/bin/python3")
 def _():
     reset()
     start("W1", "dev-worker")
@@ -502,7 +502,7 @@ def _():
     os.cpu_count = lambda: 16
     try:
         V.update(cpu=0, host=100000, docker=4000)
-        assert g.snapshot(st, cfg)["cap"] == 25  # 16 x 2 x 0.8, above the old hard cap of 12
+        assert g.snapshot(st, cfg)["cap"] == 25  # 16 x 2 x 0.8: capacity follows the machine, no fixed cap
         reset(cpu=0, host=100000)
         start("P1", "dev")
         settle()
@@ -530,14 +530,14 @@ def _():
     assert spawn("P2", "qa", "qa-worker")[0] == 2
 
 
-@case("26 X1 a heavy step's own growth never stops a light worker; emergency stops it, the holder survives")
+@case("26 a heavy step's own growth never stops a light worker; emergency stops it, the holder survives")
 def _():
     reset(host=4000)
     start("P1", "dev")
     start("H", "dev-worker")
     start("L", "dev-worker")
     settle()
-    assert acquire_as("H", "dev-worker", "typecheck:x1") == 0
+    assert acquire_as("H", "dev-worker", "typecheck:grow") == 0
     settle(host=1000)
     for _ in range(3):
         assert pre("L", "dev-worker")[0] == 0
@@ -546,7 +546,7 @@ def _():
     code, err = pre("L", "dev-worker")
     assert code == 2 and "emergency" in err, err
     assert pre("H", "dev-worker")[0] == 0
-    assert pre("H", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy release typecheck:x1")[0] == 0
+    assert pre("H", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy release typecheck:grow")[0] == 0
 
 
 @case("27 memory shrink keeps each team's oldest worker and the oldest up to capacity")
@@ -602,7 +602,7 @@ def _():
     assert pre("W6", "dev-worker")[0] == 0
 
 
-@case("30 an old reading cannot keep a stop state alive")
+@case("30 a reading older than 60 s cannot keep a stop state alive")
 def _():
     reset()
     start("P1", "dev")
@@ -625,7 +625,7 @@ def _():
         assert log().count("ERROR") == 1, (bad, log())
 
 
-@case("32 L1 two leases granted together share one drop: a third lease is denied")
+@case("32 two leases granted together share one drop: a third lease is denied")
 def _():
     reset(host=9200)
     assert heavy("acquire", "test:a")[0] == 0
@@ -638,7 +638,7 @@ def _():
     assert re.search(r"lease deny test:c reason=effective free 1008MB", log()), log()
 
 
-@case("33 L1 with two leases a genuine shrink still stops the newest non-holder")
+@case("33 with two leases a genuine shrink still stops the newest non-holder")
 def _():
     reset(host=9200)
     start("P1", "dev")
@@ -657,22 +657,22 @@ def _():
     assert pre("W01", "dev-worker")[0] == 0
 
 
-@case("34 n1 emergency denies lease renewal and new leases, even for a holder; release still works")
+@case("34 emergency denies lease renewal and new leases, even for a holder; release still works")
 def _():
     reset()
     start("P1", "dev")
     start("H", "dev-worker")
-    assert acquire_as("H", "dev-worker", "test:n1") == 0
+    assert acquire_as("H", "dev-worker", "test:emerg") == 0
     settle(host=400)
-    assert acquire_as("H", "dev-worker", "test:n1") == 1  # renewal denied
-    assert acquire_as("H", "dev-worker", "build:n1") == 1  # new lease denied
-    assert "lease deny test:n1 reason=emergency" in log()
+    assert acquire_as("H", "dev-worker", "test:emerg") == 1  # renewal denied
+    assert acquire_as("H", "dev-worker", "build:emerg") == 1  # new lease denied
+    assert "lease deny test:emerg reason=emergency" in log()
     assert pre("H", "dev-worker")[0] == 0  # holder never stopped
-    assert pre("H", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy release test:n1")[0] == 0
-    assert heavy("release", "test:n1")[0] == 0 and not state()["leases"]
+    assert pre("H", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy release test:emerg")[0] == 0
+    assert heavy("release", "test:emerg")[0] == 0 and not state()["leases"]
 
 
-@case("35 n2 bad scalar state fields reset that field once with one ERROR line")
+@case("35 bad scalar state fields reset that field once with one ERROR line")
 def _():
     for bad in ({"raw_t": "x"}, {"stop_effective": "bogus"}, {"last_raw": 3}, {"stop_raw_t": None},
                 {"vitals": {"t": "x"}}, {"docker": 5}):
@@ -690,10 +690,10 @@ def _():
         assert "P1" in state()["running"]  # only the field was reset, not the state
 
 
-@case("36 L1b a drop before a lease's grant is not that lease's use")
+@case("36 a drop before a lease's grant is not that lease's use")
 def _():
     cfg = g.load_config()
-    # L1b: A at 16000 grows to host 8000, B granted at 8000: B still owes 4096, a third lease is denied
+    # A at 16000 grows to host 8000, B granted at 8000: B still owes 4096, a third lease is denied
     reset(host=16000)
     assert heavy("acquire", "test:a")[0] == 0
     V["host"] = 8000
@@ -701,7 +701,7 @@ def _():
     assert g.reserved_mb(state(), cfg, 8000) >= 4096
     assert heavy("acquire", "test:c")[0] == 1
     assert "lease deny test:c reason=effective free 3904MB" in log(), log()
-    # L1c: A at 12000, host 5500, B granted at 5500: reserve is B's full 4096
+    # A at 12000, host 5500, B granted at 5500: reserve is B's full 4096
     reset(host=12000)
     assert heavy("acquire", "test:a")[0] == 0
     V["host"] = 5500
@@ -709,7 +709,7 @@ def _():
     assert g.reserved_mb(state(), cfg, 5500) == 4096
 
 
-@case("37 m-a the stop test uses the single count: 16 agents, two leases at 9200, host 5200 -> shrink")
+@case("37 the stop test uses the single count: 16 agents, two leases at 9200, host 5200 -> shrink")
 def _():
     reset(host=9200)
     start("P1", "dev")
@@ -728,7 +728,7 @@ def _():
     assert pre("W01", "dev-worker")[0] == 0
 
 
-@case("38 m-b a non-number lease free_at resets that value once with one ERROR line")
+@case("38 a non-number lease free_at resets that value once with one ERROR line")
 def _():
     reset()
     start("P1", "dev")
@@ -744,7 +744,7 @@ def _():
     assert state()["leases"]["test:x"]["free_at"] is None
 
 
-@case("39 S1 an earlier lease growing past heavy_mb after a later grant never eats the later reserve")
+@case("39 an earlier lease growing past heavy_mb after a later grant never eats the later reserve")
 def _():
     reset(host=16000)
     assert heavy("acquire", "test:a")[0] == 0
@@ -756,7 +756,7 @@ def _():
     assert "lease deny test:c reason=effective free 3904MB" in log(), log()
 
 
-@case("40 S4b earlier lease expires with its memory still used: a third lease is denied")
+@case("40 earlier lease expires with its memory still used: a third lease is denied")
 def _():
     reset(host=16000)
     assert heavy("acquire", "test:a")[0] == 0
@@ -769,7 +769,7 @@ def _():
     assert "lease expired test:a" in log() and "lease deny test:c reason=effective free 3904MB" in log(), log()
 
 
-@case("41 m-c the stop test uses the generous count, admission the conservative one")
+@case("41 the stop test uses the generous count, admission the conservative one")
 def _():
     reset(host=16000)
     start("P1", "dev")
@@ -967,6 +967,21 @@ def _():
         assert log().count("left out") == 9, log()
         g.load_services()
         assert log().count("left out") == 9  # logged once for this version
+    finally:
+        g.SERVICES, g.SERVICES_FILE = keep, path
+
+
+@case("50 services.json: an empty stops list is left out; an empty containers list counts only beside a port")
+def _():
+    reset()
+    keep, path = g.SERVICES, g.SERVICES_FILE
+    try:
+        g.SERVICES_FILE = os.path.join(TMP, "empty-lists.json")
+        with open(g.SERVICES_FILE, "w") as f:
+            json.dump({"stops0": {"containers": ["c"], "stops": []}, "empty": {"containers": []},
+                       "web": {"port": 3000, "containers": []}}, f)
+        assert list(g.load_services()) == ["web"], g.load_services()
+        assert "'stops0' left out" in log() and "'empty' left out" in log(), log()
     finally:
         g.SERVICES, g.SERVICES_FILE = keep, path
 

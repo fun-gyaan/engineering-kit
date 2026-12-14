@@ -107,11 +107,12 @@ def load_services():
     out, problems = {}, []
     for name, v in raw.items():
         ok = re.fullmatch(r"[A-Za-z0-9._-]{1,80}", name) and isinstance(v, dict) \
-            and ("containers" in v or "port" in v) \
-            and ("containers" not in v or strs(v["containers"])) and ("stops" not in v or strs(v["stops"])) \
-            and ("port" not in v or (type(v["port"]) is int and 0 < v["port"] < 65536))
+            and ("containers" not in v or strs(v["containers"])) \
+            and ("stops" not in v or (strs(v["stops"]) and v["stops"])) \
+            and ("port" not in v or (type(v["port"]) is int and 0 < v["port"] < 65536)) \
+            and (v.get("containers") or "port" in v)
         if not ok:
-            problems.append(f"entry {name!r} left out: needs containers (list of names) or port (int), stops a list of names")
+            problems.append(f"entry {name!r} left out: needs a non-empty containers list of names or a port (int); stops, when given, a non-empty list of names")
             continue
         out[name] = {**v, **{k: str(v.get(k) or "") for k in ("repo", "stop", "start")}}
     if problems:

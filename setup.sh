@@ -55,29 +55,38 @@ except FileNotFoundError:
     cfg, mode = {}, 0o644
 gov = "python3 ~/.claude/governor/governor.py"
 dc = 'python3 "$HOME/.claude/hooks/delivery-check.py"'
-# Each kit hook is recognised by its script and verb, whatever form the path takes (~, $HOME or absolute).
-wanted = [("PreToolUse", "*", f"{gov} pre", r"governor/governor\.py[\"']?\s+pre\b"),
-          ("SubagentStart", None, f"{gov} start", r"governor/governor\.py[\"']?\s+start\b"),
-          ("SubagentStart", None, dc, r"hooks/delivery-check\.py\b"),
-          ("SubagentStop", None, f"{gov} stop", r"governor/governor\.py[\"']?\s+stop\b"),
-          ("SubagentStop", None, dc, r"hooks/delivery-check\.py\b"),
-          ("UserPromptSubmit", None, dc, r"hooks/delivery-check\.py\b"),
-          ("Stop", None, dc, r"hooks/delivery-check\.py\b")]
+# Each kit hook is recognised by its script and verb, whatever form the path takes (~, $HOME or absolute),
+# and only in a group that applies to every tool (matcher "*", empty or absent): an entry under a narrower
+# matcher such as "Bash" does not stand in for the kit's hook.
+GOV = r"governor/governor\.py[\"']?\s+%s\s*$"
+DC = r"hooks/delivery-check\.py[\"']?\s*$"
+wanted = [("PreToolUse", "*", f"{gov} pre", GOV % "pre"),
+          ("SubagentStart", None, f"{gov} start", GOV % "start"),
+          ("SubagentStart", None, dc, DC),
+          ("SubagentStop", None, f"{gov} stop", GOV % "stop"),
+          ("SubagentStop", None, dc, DC),
+          ("UserPromptSubmit", None, dc, DC),
+          ("Stop", None, dc, DC)]
 hooks = cfg.setdefault("hooks", {})
 for event, matcher, command, pattern in wanted:
     groups = hooks.setdefault(event, [])
-    if any(re.search(pattern, h.get("command", "")) for g in groups for h in g.get("hooks", [])):
+    if any(re.search(pattern, h.get("command", "")) for g in groups if g.get("matcher") in (None, "", "*")
+           for h in g.get("hooks", [])):
         continue
     entry = {"type": "command", "command": command}
     if command == dc:
         entry["timeout"] = 10
     groups.append({"matcher": matcher, "hooks": [entry]} if matcher else {"hooks": [entry]})
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.")
-with os.fdopen(fd, "w") as f:
-    json.dump(cfg, f, indent=2)
-    f.write("\n")
-os.chmod(tmp, mode)
-os.replace(tmp, path)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.remove(tmp)  # only on failure: after os.replace the temp name is gone
 PY
 
 echo "Checking the installed Governor and delivery-check hook"

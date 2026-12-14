@@ -45,7 +45,7 @@ def blocks(out):
 
 def fresh(live_agent=False):
     for p in PROJ:
-        open(bus(p), "w").write(json.dumps({"sender": "Dev", "type": "HANDOFF", "feature": "old"}) + "\n")
+        open(bus(p), "w").write(json.dumps({"sender": "Dev", "type": "HANDOFF", "feature": "earlier"}) + "\n")
     for f in (STATE, STATE + ".lock"):
         if os.path.exists(f):
             os.remove(f)

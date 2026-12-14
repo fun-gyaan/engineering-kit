@@ -49,7 +49,7 @@ DeliveryLead            (read-only pacer beside the chain: reads bus, notes, Gov
 
 - agents = running non-stale agents (minimum 1); reserves = the admission count above, counted once (1x) in both admission tests. Reserves and CPU gate admission only (new spawns and new leases). Stopping reads memory only: stop-host free RAM = host free RAM + used (the generous stop count above), so a heavy step's own growth never stops a light worker; emergency reads raw host free RAM.
 - Docker VM pressure never stops host agents (stopping them frees no Docker memory): Docker VM free < docker_freeze_mb denies new worker spawns and Docker-kind leases; Docker VM free < docker_shrink_mb also denies every new heavy lease.
-- Hysteresis: a state must hold for 2 consecutive readings before it takes effect. A previous reading older than 60 s counts for nothing, so an old reading cannot keep a stop state alive after idle.
+- Hysteresis: a state must hold for 2 consecutive readings before it takes effect. A previous reading older than 60 s counts for nothing, so it cannot keep a stop state alive after idle.
 
 ### Product
 - Input: feature request.

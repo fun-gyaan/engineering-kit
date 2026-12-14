@@ -2,17 +2,23 @@
 # Self-check for setup.sh: runs it twice into temp HOMEs (never the real one). Exit 0 only if every case passes.
 set -euo pipefail
 KIT="$(cd "$(dirname "$0")/.." && pwd)"
+# Every temp home and the self-checks' temp dirs live under one private TMPDIR, removed on exit.
+ROOT="$(mktemp -d "${TMPDIR:-/tmp}/setup-test.XXXXXX")"
+trap 'rm -rf "${ROOT:?}"' EXIT
+export TMPDIR="$ROOT"
 fail() { echo "FAIL $*" >&2; exit 1; }
+home() { mktemp -d "$ROOT/home.XXXXXX"; }
+mode() { python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$1"; }  # same on macOS and Linux
 run() { HOME="$1" bash "$KIT/setup.sh" >/dev/null; }
 
 # 1 CLAUDE.md without a trailing newline: the import goes on its own line, once.
-H="$(mktemp -d)"; mkdir -p "$H/.claude"; printf 'my rules' > "$H/.claude/CLAUDE.md"
+H="$(home)"; mkdir -p "$H/.claude"; printf 'my rules' > "$H/.claude/CLAUDE.md"
 run "$H"; run "$H"
 [ "$(cat "$H/.claude/CLAUDE.md")" = "$(printf 'my rules\n@~/.claude/AGENTS.md')" ] || fail "1 CLAUDE.md: $(cat "$H/.claude/CLAUDE.md")"
 echo "ok  1 CLAUDE.md without trailing newline gets the import on its own line, once"
 
 # 2 equivalent hook commands (absolute path, \$HOME) count as the kit's hooks; other hooks and keys are kept.
-H="$(mktemp -d)"; mkdir -p "$H/.claude"
+H="$(home)"; mkdir -p "$H/.claude"
 cat > "$H/.claude/settings.json" <<EOF
 {"theme": "dark", "hooks": {
  "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "/usr/bin/python3 $H/.claude/governor/governor.py pre"}]}],
@@ -33,13 +39,30 @@ PY
 echo "ok  2 equivalent hook commands are not registered twice; other hooks and keys kept"
 
 # 3 a symlinked settings.json stays a symlink, its target is updated and keeps its mode.
-H="$(mktemp -d)"; mkdir -p "$H/.claude" "$H/dotfiles"
+H="$(home)"; mkdir -p "$H/.claude" "$H/dotfiles"
 echo '{}' > "$H/dotfiles/settings.json"; chmod 600 "$H/dotfiles/settings.json"
 ln -s "$H/dotfiles/settings.json" "$H/.claude/settings.json"
 run "$H"
 [ -L "$H/.claude/settings.json" ] || fail "3 symlink replaced"
 grep -q 'governor.py pre' "$H/dotfiles/settings.json" || fail "3 target not updated"
-[ "$(stat -f %Lp "$H/dotfiles/settings.json" 2>/dev/null || stat -c %a "$H/dotfiles/settings.json")" = 600 ] || fail "3 mode changed"
+[ "$(mode "$H/dotfiles/settings.json")" = 600 ] || fail "3 mode changed"
 echo "ok  3 symlinked settings.json stays a symlink; target updated with its mode kept"
 
-echo "setup-test: 3/3 passed"
+# 4 a governor entry under a narrower matcher (Bash) does not stand in for the kit's "*" hook; the verb is anchored.
+H="$(home)"; mkdir -p "$H/.claude"
+cat > "$H/.claude/settings.json" <<'JSON'
+{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /opt/mygov/governor/governor.py pre"}]}],
+ "SubagentStart": [{"hooks": [{"type": "command", "command": "python3 ~/.claude/governor/governor.py start --verbose"}]}]}}
+JSON
+run "$H"; run "$H"
+python3 - "$H/.claude/settings.json" <<'PY' || fail "4 matcher"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+pre = [(g.get("matcher"), h["command"]) for g in cfg["hooks"]["PreToolUse"] for h in g["hooks"]]
+assert pre == [("Bash", "python3 /opt/mygov/governor/governor.py pre"), ("*", "python3 ~/.claude/governor/governor.py pre")], pre
+start = [h["command"] for g in cfg["hooks"]["SubagentStart"] for h in g["hooks"]]
+assert "python3 ~/.claude/governor/governor.py start" in start and len(start) == 3, start
+PY
+echo "ok  4 a Bash-matcher governor entry does not suppress the kit's * hook; the verb is anchored"
+
+echo "setup-test: 4/4 passed"
