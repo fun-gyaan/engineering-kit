@@ -1,0 +1,8 @@
+{
+  "search": {"containers": ["example-search"], "repo": "example-app", "stop": "make stop-search", "start": "make start-search"},
+  "db": {"stops": ["search", "db", "cache", "api"], "containers": ["example-db"], "repo": "example-app", "stop": "make down (whole app stack)", "start": "make start"},
+  "cache": {"stops": ["search", "db", "cache", "api"], "containers": ["example-cache"], "repo": "example-app", "stop": "make down (whole app stack)", "start": "make start"},
+  "api": {"stops": ["search", "db", "cache", "api"], "containers": ["example-api-blue", "example-api-green"], "repo": "example-app", "stop": "make down (whole app stack)", "start": "make start"},
+  "ledger": {"containers": ["ledger-"], "repo": "ledger/docker", "stop": "docker compose down (volumes survive)", "start": "docker compose up -d"},
+  "web-dev": {"port": 3000, "repo": "example-web", "stop": "Ctrl-C its dev server terminal", "start": "make dev"}
+}

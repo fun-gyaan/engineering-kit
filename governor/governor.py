@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+"""Resource Governor for a Product / Dev / QA agent triad, run by Claude Code hooks.
+
+  governor.py pre      PreToolUse hook: allow or deny spawns, stop workers on memory exhaustion, track last_seen
+  governor.py start    SubagentStart hook: register a running agent
+  governor.py stop     SubagentStop hook: unregister it and release its heavy leases
+  governor.py status   print vitals (host + Docker VM), capacity, leases and agents
+  governor.py reset    clear state (use if counts look stuck)
+  governor.py heavy acquire <kind>:<name>   exit 0 granted or renewed, 1 denied (wait), 2 usage error
+  governor.py heavy release <kind>:<name>   exit 0 always
+  governor.py heavy status                  print leases, exit 0
+  governor.py priority set <prefix>...      priority lanes (one lease-name prefix per line in GOVERNOR_DIR/priority)
+  governor.py priority clear                remove every priority lane
+  governor.py service need|release <service> <agent-label>   declare which local service a live agent uses
+
+Heavy kinds: typecheck test build install docker-build restore make-start seed.
+GOVERNOR_DIR (default: this script's directory) holds state.json, state.lock, governor.log, config.json, services.json.
+Deny = exit code 2 with the reason on stderr. Any internal error fails open (exit 0)
+so a governor bug never blocks Claude Code.
+"""
+import copy
+import fcntl
+import json
+import os
+import re
+import sys
+import time
+
+HERE = os.environ.get("GOVERNOR_DIR") or os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "state.json")
+LOCK = os.path.join(HERE, "state.lock")
+LOG = os.path.join(HERE, "governor.log")
+CONFIG = os.path.join(HERE, "config.json")
+PRIORITY = os.path.join(HERE, "priority")
+SERVICES_FILE = os.path.join(HERE, "services.json")
+PRIORITY_WAIT_S = 600  # a denied priority request holds non-priority leases back this long
+
+TEAMS = ("product", "dev", "qa")
+SEVERITY = {"allow": 0, "freeze": 1, "shrink": 2, "emergency": 3}
+DEFAULTS = {
+    "reserve_cpu_pct": 20,         # CPU % kept free in the CPU cap
+    "agent_mb": 600,               # RAM price of every running agent; drives capacity, freeze/shrink tests, emergency
+    "heavy_mb": 4096,              # RAM reserved per heavy lease, shrinking as the step's real usage shows in host free
+    "heavy_ttl_s": 3600,           # lease lifetime (renew resets it); frees a dead holder's reserve, never stops anyone
+    "freeze_cpu_pct": 60,          # CPU % at or above which no worker spawns (admission only)
+    "shrink_cpu_pct": 85,          # CPU % above which no new spawns or leases (admission only)
+    "vitals_cache_s": 2,           # host vitals cache
+    "stale_agent_s": 900,          # agent silent this long and holding no lease is not counted (bookkeeping, never stops)
+    "reservation_ttl_s": 120,      # spawn reservation lifetime until its SubagentStart arrives
+    "docker_cache_s": 20,          # Docker VM free memory cache
+    "docker_freeze_mb": 1024,      # Docker VM free below this: no Docker-kind leases, no worker spawns
+    "docker_shrink_mb": 512,       # Docker VM free below this: no heavy leases at all
+}
+STATE_KEYS = ("running", "reserved", "leases", "pending_holder", "vitals", "docker", "last_raw", "effective",
+              "raw_t", "stop_last_raw", "stop_effective", "stop_raw_t", "priority_pending", "needs")
+HEAVY_KINDS = ("typecheck", "test", "build", "install", "docker-build", "restore", "make-start", "seed")
+DOCKER_KINDS = ("docker-build", "restore", "make-start", "seed")
+LABEL_RE = re.compile(r"(%s):[A-Za-z0-9._/-]{1,80}" % "|".join(re.escape(k) for k in HEAVY_KINDS))
+ACQUIRE_RE = re.compile(r"governor\.py\s+heavy\s+acquire\s+([A-Za-z0-9._/:-]+)")
+NEED_RE = re.compile(r"governor\.py\s+service\s+need\s+([A-Za-z0-9._-]+)\s+([A-Za-z0-9._/:-]+)")
+BYPASS_RE = re.compile(r"[ \t]*(?:/usr/bin/)?python3[ \t]+(\S+)[ \t]+heavy[ \t]+(release|status)([ \t]+[A-Za-z0-9._/:-]+)?[ \t]*")
+PENDING_MAX = 50
+HYSTERESIS_MAX_AGE_S = 60
+BYPASS_PATHS = {os.path.realpath(os.path.expanduser("~/.claude/governor/governor.py")), os.path.realpath(__file__)}
+
+
+def now():
+    return time.time()
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG) as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+
+
+def load_services():
+    """Local services agents may need, read from services.json: {name: {...}}. Each entry has
+    containers: Docker names (exact, or prefix when ending in "-"), or port: a dev server found by its listening TCP port;
+    repo: where the commands run; stop/start: the project's own documented commands;
+    stops (optional): every service the stop command takes down (default: the service itself).
+    A missing file gives no services; unreadable JSON gives no services and an ERROR log line."""
+    try:
+        with open(SERVICES_FILE) as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            raise ValueError("services.json must be a JSON object")
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        try:
+            log(f"ERROR services.json unreadable: {e!r}")
+        except OSError:
+            pass
+        return {}
+    out = {}
+    for name, v in raw.items():
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,80}", name) and isinstance(v, dict):
+            out[name] = {**v, **{k: str(v.get(k) or "") for k in ("repo", "stop", "start")}}
+    return out
+
+
+SERVICES = load_services()
+
+
+def team_of(agent_type):
+    agent_type = (agent_type or "").lower()
+    if agent_type in TEAMS:
+        return agent_type
+    if agent_type.endswith("-worker") and agent_type[:-7] in TEAMS:
+        return agent_type[:-7]
+    return None
+
+
+def is_worker(agent_type):
+    return (agent_type or "").lower().endswith("-worker") and team_of(agent_type) is not None
+
+
+def mb(v):
+    return f"{v:.0f}" if v is not None else "n/a"
+
+
+# ---------- vitals ----------
+
+def read_vitals(st, cfg):
+    cached = st.get("vitals")
+    if cached and now() - cached["t"] < cfg["vitals_cache_s"]:
+        return cached["cpu"], cached["free_mb"]
+    try:
+        import psutil
+        cpu = psutil.cpu_percent(interval=0.1)
+        free_mb = psutil.virtual_memory().available / (1024 * 1024)
+    except ImportError:
+        cores = os.cpu_count() or 1
+        cpu = min(100.0, os.getloadavg()[0] / cores * 100)
+        free_mb = None  # unknown without psutil
+    st["vitals"] = {"t": now(), "cpu": cpu, "free_mb": free_mb}
+    return cpu, free_mb
+
+
+def docker_free_mb(st, cfg):
+    """Free memory inside Docker Desktop's VM (where Mongo/backend live); None when Docker isn't running."""
+    cached = st.get("docker")
+    if cached and now() - cached["t"] < cfg["docker_cache_s"]:
+        return cached["free_mb"]
+    free = None
+    try:
+        import subprocess
+        total = int(subprocess.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True, text=True, timeout=5).stdout.strip())
+        out = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}"], capture_output=True, text=True, timeout=10).stdout
+        units = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
+        used = 0.0
+        for line in out.splitlines():
+            m = re.match(r"\s*([\d.]+)\s*([KMG]i?B|B)", line)
+            if m:
+                used += float(m.group(1)) * units.get(m.group(2), 1)
+        free = (total - used) / (1024 * 1024)
+    except Exception:
+        free = None
+    st["docker"] = {"t": now(), "free_mb": free}
+    return free
+
+
+# ---------- leases ----------
+
+def used_within_leases(st, cfg, host):
+    """STOP test: RAM live leases have already taken from host free (generous; it only avoids needless stops):
+    min(sum over leases of min(heavy_mb, max(0, free_at_i - host)), max(0, max(free_at) - host)).
+    The first term credits each lease only with the drop since its own grant (a drop before a grant is not
+    that lease's use); the second counts one shared drop once, never once per lease."""
+    marks = [l["free_at"] for l in st["leases"].values() if l.get("free_at") is not None]
+    if host is None or not marks:
+        return 0.0
+    per_lease = sum(min(cfg["heavy_mb"], max(0.0, m - host)) for m in marks)
+    return min(per_lease, max(0.0, max(marks) - host))
+
+
+def reserved_mb(st, cfg, host):
+    """ADMISSION (new spawns and leases): RAM still to come for all live leases, conservative.
+    At most one heavy_mb of observed growth is credited: n x heavy_mb - min(heavy_mb, max(0, max(free_at) - host)),
+    so a lease granted later always keeps its full reserve whatever an earlier lease's step does."""
+    marks = [l["free_at"] for l in st["leases"].values() if l.get("free_at") is not None]
+    used = min(cfg["heavy_mb"], max(0.0, max(marks) - host)) if host is not None and marks else 0.0
+    return len(st["leases"]) * cfg["heavy_mb"] - used
+
+
+def holds_lease(st, aid):
+    return any(l["holder"] == aid for l in st["leases"].values())
+
+
+# ---------- capacity and state ----------
+
+def capacity(cfg, cpu, eff):
+    cores = os.cpu_count() or 4
+    headroom = max(0.0, (100.0 - cpu - cfg["reserve_cpu_pct"]) / 100.0)
+    cpu_cap = int(cores * 2 * headroom)
+    ram_cap = int(eff / cfg["agent_mb"]) if eff is not None else cpu_cap
+    return max(1, min(cpu_cap, ram_cap))
+
+
+def raw_machine_state(cfg, cpu, host, agents_mb, res):
+    """Host only: Docker VM pressure denies spawns and leases but never stops host agents.
+    Agents count at 2x in the freeze test, lease reserves at 1x in both tests."""
+    if host is not None and host < cfg["agent_mb"]:
+        return "emergency"
+    if cpu > cfg["shrink_cpu_pct"] or (host is not None and host < agents_mb + res):
+        return "shrink"
+    if cpu >= cfg["freeze_cpu_pct"] or (host is not None and host < 2 * agents_mb + res):
+        return "freeze"
+    return "allow"
+
+
+def machine_state(st, raw, prefix=""):
+    """Hysteresis: a new state takes effect only after 2 consecutive identical readings. A previous reading
+    older than HYSTERESIS_MAX_AGE_S counts for nothing and cannot keep a more severe state alive."""
+    t = now()
+    prev_raw = st.get(prefix + "last_raw")
+    eff = st.get(prefix + "effective", "allow")
+    if t - st.get(prefix + "raw_t", 0) > HYSTERESIS_MAX_AGE_S:
+        prev_raw = None
+        eff = min(eff, raw, key=SEVERITY.get)
+    st[prefix + "last_raw"], st[prefix + "raw_t"] = raw, t
+    if prev_raw == raw:
+        eff = raw
+    st[prefix + "effective"] = eff
+    return eff
+
+
+# ---------- bookkeeping ----------
+
+def normalize(st):
+    """Fill defaults and drop unknown keys."""
+    t = now()
+    st.setdefault("running", {})
+    st.setdefault("reserved", [])
+    st.setdefault("leases", {})
+    st.setdefault("pending_holder", {})
+    st.setdefault("priority_pending", {})
+    st.setdefault("needs", {})
+    for key in [k for k in st if k not in STATE_KEYS]:
+        st.pop(key)
+    st["pending_holder"] = {k: v for k, v in st["pending_holder"].items() if isinstance(v, dict)}
+    if not isinstance(st["priority_pending"], dict):
+        st["priority_pending"] = {}
+    st["priority_pending"] = {k: v for k, v in st["priority_pending"].items() if isinstance(v, (int, float))}
+    if not isinstance(st["needs"], dict):
+        st["needs"] = {}
+    st["needs"] = {svc: {lab: n for lab, n in labs.items() if isinstance(n, dict) and isinstance(n.get("t"), (int, float))}
+                   for svc, labs in st["needs"].items() if svc in SERVICES and isinstance(labs, dict)}
+    num = (int, float)
+    checks = {k: (lambda v: v in SEVERITY) for k in ("last_raw", "effective", "stop_last_raw", "stop_effective")}
+    checks.update({k: (lambda v: isinstance(v, num)) for k in ("raw_t", "stop_raw_t")})
+    checks["vitals"] = lambda v: (isinstance(v, dict) and isinstance(v.get("t"), num) and isinstance(v.get("cpu"), num)
+                                  and isinstance(v.get("free_mb"), num + (type(None),)))
+    checks["docker"] = lambda v: (isinstance(v, dict) and isinstance(v.get("t"), num)
+                                  and isinstance(v.get("free_mb"), num + (type(None),)))
+    for key, ok in checks.items():
+        if key in st and not ok(st[key]):
+            log(f"ERROR state.json bad field {key}={st.pop(key)!r}, reset that field")
+    for r in st["running"].values():
+        r.setdefault("last_seen", t)
+    # shape check: anything malformed raises here, inside the caller's wrong-shape guard
+    for r in st["running"].values():
+        r["team"], r["worker"], float(r["start"]) + float(r["last_seen"])
+    for r in st["reserved"]:
+        r["team"], r["worker"], float(r["t"])
+    for label, l in st["leases"].items():
+        l["kind"], l["holder"], float(l["t"])
+        if not isinstance(l.get("free_at"), (int, float, type(None))):
+            log(f"ERROR state.json bad free_at {l['free_at']!r} for lease {label}, reset to unknown")
+            l["free_at"] = None
+
+
+def cleanup(st, cfg):
+    t = now()
+    st["reserved"] = [r for r in st["reserved"] if t - r["t"] < cfg["reservation_ttl_s"]]
+    for label in [k for k, l in st["leases"].items() if t - l["t"] > cfg["heavy_ttl_s"]]:
+        lease = st["leases"].pop(label)
+        log(f"lease expired {label} holder {lease['holder']}")
+    running = st["running"]
+    for aid in [a for a, r in running.items() if t - r["last_seen"] > 6 * cfg["stale_agent_s"] and not holds_lease(st, a)]:
+        log(f"drop stale agent {aid} ({running[aid]['type']}) - silent {t - running[aid]['last_seen']:.0f}s")
+        running.pop(aid)
+    pend = {k: v for k, v in st["pending_holder"].items()
+            if v.get("aid") in running and t - v.get("t", 0) < cfg["reservation_ttl_s"]}
+    st["pending_holder"] = pend
+    st["priority_pending"] = {k: v for k, v in st["priority_pending"].items() if t - v < PRIORITY_WAIT_S}
+
+
+def is_stale(st, cfg, aid, rec):
+    return now() - rec["last_seen"] > cfg["stale_agent_s"] and not holds_lease(st, aid)
+
+
+def live(st, cfg):
+    return {a: r for a, r in st["running"].items() if not is_stale(st, cfg, a, r)}
+
+
+def workers(st, cfg, team=None):
+    out = [(a, r) for a, r in live(st, cfg).items() if r["worker"] and (team is None or r["team"] == team)]
+    return sorted(out, key=lambda x: x[1]["start"])
+
+
+def principals(st, cfg):
+    return sorted([(a, r) for a, r in live(st, cfg).items() if not r["worker"]], key=lambda x: x[1]["start"])
+
+
+def keep_set(st, cfg, cap):
+    """Workers that survive a memory shrink: the oldest `cap` overall plus the oldest of each team (floor 1)."""
+    ws = workers(st, cfg)
+    keep = {a for a, _ in ws[:cap]}
+    for t in TEAMS:
+        team_ws = [a for a, r in ws if r["team"] == t]
+        if team_ws:
+            keep.add(team_ws[0])
+    return keep
+
+
+def snapshot(st, cfg):
+    cpu, host = read_vitals(st, cfg)
+    dfree = docker_free_mb(st, cfg)
+    n = len(live(st, cfg))  # principals load the machine too, not only workers
+    res = reserved_mb(st, cfg, host)
+    eff = max(0.0, host - res) if host is not None else None
+    cap = capacity(cfg, cpu, eff)
+    agents_mb = max(1, n) * cfg["agent_mb"]
+    state = machine_state(st, raw_machine_state(cfg, cpu, host, agents_mb, res))
+    # Stopping reads memory only (CPU and reserves gate admission, never stop). Memory a live lease has used
+    # within its reservation is already budgeted, so a heavy step's own growth never stops a light worker.
+    stop_host = host + used_within_leases(st, cfg, host) if host is not None else None
+    stop_raw = "emergency" if host is not None and host < cfg["agent_mb"] else \
+        raw_machine_state(cfg, 0.0, stop_host, agents_mb, 0.0)
+    stop_state = machine_state(st, stop_raw, "stop_")
+    return {"cpu": cpu, "host": host, "docker": dfree, "eff": eff, "res": res, "cap": cap, "state": state,
+            "stop_state": stop_state, "stop_host": stop_host, "stop_cap": capacity(cfg, 0.0, stop_host)}
+
+
+def deny(msg):
+    log("DENY " + msg)
+    sys.stderr.write("GOVERNOR: " + msg + "\n")
+    return 2
+
+
+def new_record(atype, t):
+    return {"team": team_of(atype), "type": atype, "worker": is_worker(atype), "start": t,
+            "last_seen": t}
+
+
+# ---------- hook handlers ----------
+
+def touch(st, cfg, caller_id, caller):
+    """Update last_seen for a tool call by a triad agent (re-register an unknown one)."""
+    if not caller_id:
+        return None
+    t = now()
+    rec = st["running"].get(caller_id)
+    if rec is None:
+        if not team_of(caller):
+            return None
+        rec = st["running"][caller_id] = new_record(caller, t)
+        log(f"re-register {caller} {caller_id}")
+        return rec
+    rec["last_seen"] = t
+    return rec
+
+
+def on_pre(ev, st, cfg):
+    tool = ev.get("tool_name", "")
+    caller = ev.get("agent_type")
+    caller_id = ev.get("agent_id")
+    rec = touch(st, cfg, caller_id, caller)
+    cmd = (ev.get("tool_input") or {}).get("command", "") if tool == "Bash" else ""
+
+    # A lease can always be released or listed, even by a worker under GOVERNOR STOP.
+    bypass = BYPASS_RE.fullmatch(cmd) if cmd and "\n" not in cmd and "\r" not in cmd else None
+    if bypass and os.path.realpath(os.path.expanduser(bypass.group(1).replace("$HOME", "~"))) in BYPASS_PATHS:
+        return 0
+    if cmd and caller_id:
+        m = ACQUIRE_RE.search(cmd)
+        if m:
+            st["pending_holder"][m.group(1)] = {"aid": caller_id, "t": now()}
+            ph = st["pending_holder"]
+            while len(ph) > PENDING_MAX:
+                ph.pop(min(ph, key=lambda k: ph[k]["t"]))
+        m = NEED_RE.search(cmd)
+        if m:
+            st["pending_holder"][f"service:{m.group(1)}:{m.group(2)}"] = {"aid": caller_id, "t": now()}
+
+    s = snapshot(st, cfg)
+    state, host = s["state"], s["host"]
+
+    # 1. Stop workers only for real memory exhaustion (CPU and lease reserves never stop anyone).
+    #    A lease holder is never stopped; emergency stops every other worker, memory shrink the newest
+    #    beyond capacity (the oldest up to capacity and each team's oldest keep running).
+    if rec and rec["worker"]:
+        stop_state = s["stop_state"]
+        if stop_state == "emergency" and not holds_lease(st, caller_id):
+            return deny("GOVERNOR STOP (emergency, host free RAM critical). Return PARTIAL: result now.")
+        if stop_state == "shrink" and not holds_lease(st, caller_id) and caller_id not in keep_set(st, cfg, s["stop_cap"]):
+            return deny(f"GOVERNOR STOP (host memory {mb(host)}MB, workers over capacity {s['stop_cap']}). Return PARTIAL: result now.")
+        return 0
+
+    if rec and not rec["worker"]:
+        # Principals are stopped only for HOST memory pressure: a busy CPU only slows them, and Docker VM
+        # pressure is not relieved by stopping host agents. Newest first; one always keeps running.
+        ids = [a for a, _ in principals(st, cfg)]
+        mem_cap = max(1, int(host / cfg["agent_mb"])) if host is not None else len(ids)
+        if host is not None and host < cfg["agent_mb"] and caller_id in ids[1:]:
+            return deny("GOVERNOR STOP (emergency, host memory critical). Return PARTIAL: result now.")
+        if host is not None and host < 1.5 * cfg["agent_mb"] and caller_id in ids[mem_cap:]:
+            return deny(f"GOVERNOR STOP (host memory {host:.0f}MB, principals over capacity {mem_cap}). Return PARTIAL: result now.")
+
+    if tool not in ("Agent", "Task"):
+        return 0
+
+    sub = (ev.get("tool_input") or {}).get("subagent_type", "")
+    sub_team = team_of(sub)
+    caller_team = team_of(caller)
+    cap = s["cap"]
+
+    if sub in TEAMS:  # principal spawn: allowed while within capacity, or when none runs
+        running_p = len(principals(st, cfg)) + sum(1 for r in st["reserved"] if not r["worker"])
+        if SEVERITY[state] >= SEVERITY["freeze"] and running_p >= max(1, cap):
+            return deny(f"machine in {state}; {running_p} principals already running (capacity {cap}). Wait, or run it in this session.")
+        st["reserved"].append({"team": sub, "t": now(), "worker": False})
+        log(f"allow principal {sub}")
+        return 0
+
+    if is_worker(sub):
+        if caller_team and caller_team != sub_team:
+            return deny(f"{caller} may only spawn {caller_team}-worker, not {sub}.")
+        if SEVERITY[state] >= SEVERITY["freeze"]:
+            return deny(f"machine in {state} (CPU {s['cpu']:.0f}%, host free {mb(host)}MB). Do this task yourself sequentially or wait.")
+        if s["docker"] is not None and s["docker"] < cfg["docker_freeze_mb"]:
+            return deny(f"Docker VM free {s['docker']:.0f}MB < {cfg['docker_freeze_mb']}MB. Do this task yourself sequentially or wait.")
+        # One shared pool, first come; a team with no worker yet always gets its floor of 1.
+        used = len(workers(st, cfg)) + sum(1 for r in st["reserved"] if r["worker"])
+        team_used = len(workers(st, cfg, sub_team)) + sum(1 for r in st["reserved"] if r["worker"] and r["team"] == sub_team)
+        if used >= cap and team_used:
+            return deny(f"worker capacity full ({used}/{cap}). Do this task yourself sequentially or wait.")
+        st["reserved"].append({"team": sub_team, "t": now(), "worker": True})
+        log(f"allow {sub} ({used + 1}/{cap}) cap={cap} cpu={s['cpu']:.0f}% host={mb(host)} eff={mb(s['eff'])} "
+            f"docker={mb(s['docker'])} leases={len(st['leases'])} state={state}")
+        return 0
+
+    if caller_team:  # a principal trying to bypass with another agent type
+        return deny(f"{caller} must use {caller_team}-worker for sub-agents, not '{sub}'.")
+    return 0  # normal Claude Code usage outside the triad is untouched
+
+
+def on_start(ev, st, cfg):
+    aid, atype = ev.get("agent_id"), ev.get("agent_type")
+    team = team_of(atype)
+    if not aid or not team:
+        return 0
+    worker = is_worker(atype)
+    for i, r in enumerate(st["reserved"]):
+        if r["team"] == team and r["worker"] == worker:
+            st["reserved"].pop(i)
+            break
+    st["running"][aid] = new_record(atype, now())
+    log(f"start {atype} {aid}")
+    return 0
+
+
+def on_stop(ev, st, cfg):
+    aid = ev.get("agent_id") or ""
+    for label in [k for k, l in st["leases"].items() if l["holder"] == aid]:
+        st["leases"].pop(label)
+        log(f"lease released on stop {label} holder {aid}")
+    for label in [k for k, h in st["pending_holder"].items() if h.get("aid") == aid]:
+        st["pending_holder"].pop(label)
+    for labs in st["needs"].values():
+        for lab in [k for k, n in labs.items() if n.get("aid") == aid]:
+            labs.pop(lab)
+    rec = st["running"].pop(aid, None)
+    if rec:
+        log(f"stop {rec['type']} after {now() - rec['start']:.0f}s")
+    return 0
+
+
+# ---------- priority lanes ----------
+
+def read_priority():
+    try:
+        with open(PRIORITY) as f:
+            return [p for p in (line.strip() for line in f) if p]
+    except OSError:
+        return []
+
+
+def priority_match(label, prefixes):
+    return next((p for p in prefixes if label.startswith(p)), None)
+
+
+def priority(args, st, cfg):
+    sub, prefixes = (args[0] if args else ""), args[1:]
+    if sub == "clear" and not prefixes:
+        if os.path.exists(PRIORITY):
+            os.remove(PRIORITY)
+        st["priority_pending"] = {}
+        log("priority clear")
+        print("priority cleared")
+        return 0
+    if sub == "set" and prefixes and all(re.fullmatch(r"[A-Za-z0-9._/:-]{1,90}", p) for p in prefixes):
+        tmp = PRIORITY + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("\n".join(prefixes) + "\n")
+        os.replace(tmp, PRIORITY)
+        st["priority_pending"] = {k: v for k, v in st["priority_pending"].items() if priority_match(k, prefixes)}
+        log("priority set " + " ".join(prefixes))
+        print("priority " + " ".join(prefixes))
+        return 0
+    sys.stderr.write("usage: governor.py priority set <lease-name-prefix>... | priority clear\n")
+    return 2
+
+
+# ---------- local services ----------
+
+def service_usage():
+    """{service: MB} for every registered service running now (docker stats; ps RSS for dev servers)."""
+    import subprocess
+    out = {}
+    units = {"B": 1, "KiB": 1024, "kB": 1000, "MiB": 1024 ** 2, "MB": 1000 ** 2, "GiB": 1024 ** 3, "GB": 1000 ** 3}
+    try:
+        text = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"],
+                              capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        text = ""
+    for line in text.splitlines():
+        name, _, usage = line.partition("\t")
+        m = re.match(r"\s*([\d.]+)\s*([KMG]i?B|kB|B)", usage)
+        svc = next((k for k, v in SERVICES.items() for c in v.get("containers", [])
+                    if name == c or (c.endswith("-") and name.startswith(c))), None)
+        if svc and m:
+            out[svc] = out.get(svc, 0.0) + float(m.group(1)) * units.get(m.group(2), 1) / (1024 * 1024)
+    for svc, v in SERVICES.items():
+        if "port" not in v:
+            continue
+        try:
+            pids = subprocess.run(["lsof", "-nP", f"-iTCP:{v['port']}", "-sTCP:LISTEN", "-t"],
+                                  capture_output=True, text=True, timeout=5).stdout.split()
+            if pids:
+                rss = subprocess.run(["ps", "-o", "rss=", "-p", ",".join(pids)], capture_output=True, text=True, timeout=5).stdout
+                out[svc] = sum(int(x) for x in rss.split()) / 1024
+        except Exception:
+            pass
+    return out
+
+
+def live_needs(st, cfg, svc):
+    """Labels of live agents that declared svc (the session's own declarations live for heavy_ttl_s)."""
+    alive = live(st, cfg)
+    t = now()
+    return sorted(lab for lab, n in st["needs"].get(svc, {}).items()
+                  if n.get("aid") in alive or (n.get("aid") == "session" and t - n["t"] < cfg["heavy_ttl_s"]))
+
+
+def idle_services(st, cfg, usage=None):
+    """Running services whose stop command takes down nothing a live agent needs (its "stops" scope:
+    a stop command that takes down a whole stack is offered only when no service in that stack is needed)."""
+    def stoppable(svc):
+        return not any(live_needs(st, cfg, o) for o in SERVICES[svc].get("stops", [svc]))
+    usage = service_usage() if usage is None else usage
+    return [(svc, used) for svc, used in sorted(usage.items(), key=lambda x: -x[1]) if stoppable(svc)]
+
+
+AFTER_LOCK = []  # output that needs `docker stats`, run by main() after state.lock is released
+
+
+def defer_idle_hint(st, cfg):
+    snap = copy.deepcopy(st)
+
+    def show():
+        hint = idle_hint(snap, cfg)
+        if hint:
+            print("  " + hint)
+    AFTER_LOCK.append(show)
+
+
+def idle_hint(st, cfg):
+    idle = idle_services(st, cfg)
+    if not idle:
+        return ""
+    return "idle services (no live agent needs them; stop with the repo's own command, note it on the bus): " + "; ".join(
+        f"{svc} {used:.0f}MB ({SERVICES[svc]['repo']}: {SERVICES[svc]['stop']})" for svc, used in idle)
+
+
+def service(args, st, cfg):
+    sub = args[0] if args else ""
+    if sub not in ("need", "release") or len(args) != 3 or args[1] not in SERVICES \
+            or not re.fullmatch(r"[A-Za-z0-9._/:-]{1,80}", args[2]):
+        sys.stderr.write("usage: governor.py service need|release <service> <agent-label>\n"
+                         f"services: {' '.join(SERVICES) or '(none configured: copy services.example.json to services.json)'}\n")
+        return 2
+    svc, label = args[1], args[2]
+    pending = st["pending_holder"].pop(f"service:{svc}:{label}", None)
+    if sub == "release":
+        st["needs"].get(svc, {}).pop(label, None)
+        log(f"service release {svc} {label}")
+        print(f"service released {svc} {label}")
+        return 0
+    aid = pending["aid"] if pending and pending.get("aid") in st["running"] else "session"
+    st["needs"].setdefault(svc, {})[label] = {"aid": aid, "t": now()}
+    log(f"service need {svc} {label} holder {aid}")
+    v = SERVICES[svc]
+    print(f"service need {svc} {label} (if stopped, start it: {v['repo']}: {v['start']})")
+    return 0
+
+
+def heavy(args, st, cfg):
+    sub = args[0] if args else ""
+    label = args[1] if len(args) > 1 else ""
+    if sub == "status":
+        heavy_status(st, cfg)
+        return 0
+    pending = st["pending_holder"].pop(label, None) if sub in ("acquire", "release") else None
+    if sub == "release":
+        lease = st["leases"].pop(label, None)
+        if lease is None:
+            log(f"lease release {label} unknown")
+            return 0
+        log(f"lease release {label} holder {lease['holder']}")
+        return 0
+    if sub != "acquire" or not LABEL_RE.fullmatch(label):
+        sys.stderr.write("usage: governor.py heavy acquire|release <kind>:<name> | heavy status\n"
+                         f"kinds: {' '.join(HEAVY_KINDS)}\n")
+        return 2
+    t = now()
+    s = snapshot(st, cfg)
+    prefixes = read_priority()
+    prio = priority_match(label, prefixes)
+    if s["host"] is not None and s["host"] < cfg["agent_mb"]:  # raw emergency: no renewal, no new heavy work
+        if prio:
+            st["priority_pending"][label] = t
+        log(f"lease deny {label} reason=emergency host={mb(s['host'])} docker={mb(s['docker'])} state={s['state']}")
+        print(f"heavy WAIT {label}: emergency, host free {mb(s['host'])}MB")
+        defer_idle_hint(st, cfg)
+        return 1
+    if label in st["leases"]:
+        st["leases"][label]["t"] = t
+        log(f"lease renew {label}")
+        print(f"heavy renewed {label}")
+        return 0
+    kind = label.split(":", 1)[0]
+    held = len(st["leases"])
+    dock = s["docker"]
+    reason = None
+    # Priority lane: while a priority request was denied recently, other new leases wait (held ones are never revoked).
+    waiting = next((p for p in prefixes if any(k.startswith(p) for k in st["priority_pending"])), None)
+    if not prio and waiting:
+        reason = f"GOVERNOR: priority work waiting ({waiting})"
+    elif SEVERITY[s["state"]] >= SEVERITY["shrink"]:
+        reason = f"state {s['state']}"
+    elif dock is not None and dock < cfg["docker_shrink_mb"]:
+        reason = f"docker free {dock:.0f}MB < {cfg['docker_shrink_mb']}MB"
+    elif kind in DOCKER_KINDS and any(l["kind"] in DOCKER_KINDS for l in st["leases"].values()):
+        reason = "another docker-kind lease held"
+    elif kind in DOCKER_KINDS and dock is not None and dock < cfg["docker_freeze_mb"]:
+        reason = f"docker free {dock:.0f}MB < {cfg['docker_freeze_mb']}MB"
+    elif held and (s["eff"] is None or s["eff"] < cfg["heavy_mb"]):
+        reason = f"effective free {mb(s['eff'])}MB < heavy_mb {cfg['heavy_mb']} with {held} held"
+    if reason:
+        if prio:
+            st["priority_pending"][label] = t
+        log(f"lease deny {label} reason={reason} host={mb(s['host'])} docker={mb(dock)} state={s['state']}")
+        print(f"heavy WAIT {label}: {reason}")
+        if not reason.startswith("GOVERNOR: priority") and "another docker-kind" not in reason:  # memory denials
+            defer_idle_hint(st, cfg)
+        return 1
+    st["priority_pending"].pop(label, None)
+    holder = pending["aid"] if pending and pending.get("aid") in st["running"] else "session"
+    st["leases"][label] = {"kind": kind, "t": t, "t0": t, "holder": holder, "free_at": s["host"]}
+    log(f"lease grant {label} holder {holder} held={held + 1} host={mb(s['host'])} docker={mb(dock)} state={s['state']}")
+    print(f"heavy ok {label}")
+    return 0
+
+
+def heavy_status(st, cfg):
+    t = now()
+    _, host = read_vitals(st, cfg)
+    for label, l in st["leases"].items():
+        print(f"  lease {label} holder {l['holder']} age {t - l['t0']:.0f}s ttl_left {cfg['heavy_ttl_s'] - (t - l['t']):.0f}s "
+              f"free_at {mb(l.get('free_at'))}MB")
+    if st["leases"]:
+        print(f"  leases reserve {reserved_mb(st, cfg, host):.0f}MB total (admission count)")
+    else:
+        print("  no heavy leases")
+
+
+def status(st, cfg):
+    s = snapshot(st, cfg)
+    host = mb(s["host"]) + "MB" if s["host"] is not None else "unknown (install psutil)"
+    print(f"CPU {s['cpu']:.0f}%  host free {host}  reserved {s['res']:.0f}MB  effective free {mb(s['eff'])}MB  "
+          f"docker VM free {mb(s['docker'])}MB  capacity {s['cap']}  state {s['state']}  principals {len(principals(st, cfg))}")
+    print("  workers " + "  ".join(f"{t} {len(workers(st, cfg, t))}" for t in TEAMS) + f"  (shared capacity {s['cap']})")
+    heavy_status(st, cfg)
+    prefixes = read_priority()
+    print("  priority " + (" ".join(prefixes) if prefixes else "none")
+          + "".join(f"  waiting {k} {now() - v:.0f}s" for k, v in st["priority_pending"].items()))
+    for aid, r in st["running"].items():
+        tag = " stale" if is_stale(st, cfg, aid, r) else ""
+        print(f"  - {r['type']} {aid} {now() - r['start']:.0f}s, last seen {now() - r['last_seen']:.0f}s ago{tag}")
+    snap = copy.deepcopy(st)
+    AFTER_LOCK.append(lambda: service_status(snap, cfg))
+    return 0
+
+
+def service_status(st, cfg):
+    usage = service_usage()
+    idle = {svc for svc, _ in idle_services(st, cfg, usage)}
+    for svc in SERVICES:
+        who = live_needs(st, cfg, svc)
+        if svc in usage or who:
+            state_txt = (f"running {usage[svc]:.0f}MB" if svc in usage else "stopped") + \
+                (f", needed by {' '.join(who)}" if who else ((", idle" if svc in idle else ", idle but its stop also stops a needed service") if svc in usage else ""))
+            print(f"  service {svc}: {state_txt}  ({SERVICES[svc]['repo']}: stop {SERVICES[svc]['stop']}; start {SERVICES[svc]['start']})")
+
+
+def main(argv, stdin):
+    cmd = argv[0] if argv else "status"
+    cfg = load_config()
+    AFTER_LOCK.clear()
+    ev = {}
+    if cmd in ("pre", "start", "stop"):
+        try:
+            ev = json.loads(stdin.read())
+        except ValueError:
+            return 0
+        if not isinstance(ev, dict):
+            return 0
+    elif cmd == "heavy" and len(argv) < 2:
+        sys.stderr.write("usage: governor.py heavy acquire|release <kind>:<name> | heavy status\n")
+        return 2
+    with open(LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(STATE) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            st = {}
+        if cmd == "reset":
+            st = {}
+        try:
+            if not isinstance(st, dict):
+                raise TypeError(f"state is {type(st).__name__}")
+            normalize(st)
+            cleanup(st, cfg)
+        except (AttributeError, TypeError, KeyError, ValueError) as e:  # wrong-shaped state: reset once
+            log(f"ERROR state.json wrong shape ({e!r}), reset")
+            st = {}
+            normalize(st)
+        if cmd in ("status", "reset"):
+            code = status(st, cfg)
+        elif cmd == "heavy":
+            code = heavy(argv[1:], st, cfg)
+        elif cmd == "priority":
+            code = priority(argv[1:], st, cfg)
+        elif cmd == "service":
+            code = service(argv[1:], st, cfg)
+        else:
+            code = {"pre": on_pre, "start": on_start, "stop": on_stop}[cmd](ev, st, cfg)
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, STATE)
+    for show in AFTER_LOCK:  # docker stats and lsof run here, outside state.lock
+        show()
+    return code or 0
+
+
+def run(argv, stdin):
+    try:
+        return main(argv, stdin)
+    except Exception as e:  # fail open
+        try:
+            log(f"ERROR {e!r}")
+        except OSError:
+            pass
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:], sys.stdin))

@@ -1,0 +1,14 @@
+{
+  "reserve_cpu_pct": 20,
+  "agent_mb": 600,
+  "heavy_mb": 4096,
+  "heavy_ttl_s": 3600,
+  "freeze_cpu_pct": 60,
+  "shrink_cpu_pct": 85,
+  "vitals_cache_s": 2,
+  "stale_agent_s": 900,
+  "reservation_ttl_s": 120,
+  "docker_cache_s": 20,
+  "docker_freeze_mb": 1024,
+  "docker_shrink_mb": 512
+}
