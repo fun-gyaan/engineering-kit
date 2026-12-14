@@ -223,3 +223,12 @@ Every agent and sub-agent follows this. Applies to READMEs, docs, code comments 
 3. Never what was: no change history ("no longer", "previously", "used to", "removed", "we changed", "kept so old X works"). History lives in git, PRs and the release page.
 4. Never what would be: no plans or hypotheticals ("will", "would", "TODO later"), except items planned for the next release, kept in their own clearly labelled section. Other open decisions go to the owner, not into the doc.
 5. One canonical document per domain; each repo documents its own side of a cross-repo contract, and a contract change updates every side in one pass; docs ship in the same commit or PR as the code.
+
+## 13. One-Time Activation
+
+Every orchestrator, principal and sub-agent follows this.
+
+1. At the start of a piece of work the orchestrator asks the owner once, in one message, for everything the work needs: the branches, the permissions (pushes, SSH, cloud reads, browser logins, local service and data rights) and where test logins come from. It records each answer as the owner's quoted words in `.triad/owner-authorizations.md`. From then on agents take over: they act on a recorded grant without asking again (section 11.18) and batch anything no grant covers into one question with a recommendation.
+2. No credential is written into an agent definition, rule, skill, bus line, note, commit or doc. Secrets stay where the owner put them (an untracked local file, private agent memory the owner chose, the password manager, a `.env` the owner fills).
+3. Test users on a local stack: sign in once with the local login the owner granted, set a local password for the test user through the app's own user-management screen, sign out and work as that user. This is done on a local stack only, never on a shared demo or production environment, and UI checks never run as the owner's own account.
+4. A grant covers what it names and nothing wider. An action outside every grant goes to the owner, never around a refusal.
