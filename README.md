@@ -41,9 +41,27 @@ Start work in Claude Code with `/triad <feature request>`.
 
 `review/REVIEW.md` is the review guide for any reviewer, person or agent. To run it from a coding agent:
 
-- Claude Code: run `/review [base...head | PR number]` (installed by `setup.sh`, or copy `.claude/commands/review.md` into your project's or your home `.claude/commands/`).
-- Codex: run `/prompts:review` (installed by `setup.sh`, or copy `codex/prompts/review.md` into `~/.codex/prompts/`).
+- Claude Code: run `/review [base...head | PR number | path]` (installed by `setup.sh`, or copy `.claude/commands/review.md` into your project's or your home `.claude/commands/`).
+- Codex: run `/prompts:review [base...head | PR number | path]` (installed by `setup.sh`, or copy `codex/prompts/review.md` into `~/.codex/prompts/`).
 - Any other agent that reads `AGENTS.md`: ask it to review the change by following `review/REVIEW.md`.
+
+With no argument it reviews the current branch against the branch it merges into. Examples:
+
+```
+/review                         # the current branch against the branch it merges into
+/review main...feature/invoices # every commit on feature/invoices that main does not have
+/review 42                      # pull request #42
+/review src/billing/            # the changes under one path
+/prompts:review 42              # the same, from Codex
+```
+
+From any other agent:
+
+```
+Review pull request #42 by following review/REVIEW.md in the engineering-kit. You did not write it. Report in the guide's format and end with the verdict.
+```
+
+The review ends in one verdict, **approve** or **request changes**; any finding requests changes.
 
 ## Self-checks
 
