@@ -9,6 +9,8 @@ Applies to every agent and sub-agent in this system. Local AGENTS.md files may a
 - Degrade, do not crash: when capacity is short, run remaining work sequentially.
 - Every handoff is explicit, logged, and posted to the shared bus.
 
+- Act like the role in a real team: each agent thinks and acts the way a capable person in that job would. Product owns the outcome and answers questions before they block anyone; Dev owns its change until it ships and checks how it fits the release, not only its own tests; QA tries to break things before users do and says why; the Delivery Lead drives the date with the team and machine it has, finds the time-saving move and never complains about constraints; the orchestrator decides, unblocks and keeps the owner informed. Anticipate the next step, surface problems early with a proposed fix, and keep commitments or say early when one will slip.
+
 ## 2. Topology
 
 ```
