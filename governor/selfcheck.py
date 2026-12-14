@@ -338,15 +338,15 @@ def _():
     assert "lease released on stop build:w1 holder W1" in log()
 
 
-@case("13 v1 state.json loads and pre runs")
+@case("13 old-shape state.json (no last_seen) loads and pre runs")
 def _():
     reset()
-    v1 = {"running": {"a9b": {"team": "dev", "type": "dev", "worker": False, "start": CLOCK[0] - 5}},
+    old = {"running": {"a9b": {"team": "dev", "type": "dev", "worker": False, "start": CLOCK[0] - 5}},
           "reserved": [], "vitals": {"t": 0, "cpu": 0.0, "free_mb": 3990.9}, "last_raw": "emergency",
           "effective": "emergency", "baseline": {"dev": 198.3}, "adj": {"dev": 2},
           "docker": {"t": 0, "free_mb": 5788.7}}
     with open(g.STATE, "w") as f:
-        json.dump(v1, f)
+        json.dump(old, f)
     assert pre("a9b", "dev")[0] == 0
     with open(g.STATE) as f:
         st = json.load(f)
@@ -374,7 +374,7 @@ def _():
     assert log().count("ERROR RuntimeError('forced')") == 2
 
 
-@case("15 source has no v1 keys")
+@case("15 source has no per-team quota or runtime cap keys")
 def _():
     with open(CANDIDATE) as f:
         src = f.read()
@@ -420,14 +420,14 @@ def _():
         assert pre("W1", "dev-worker", tool="Bash", command=bad)[0] == 2, repr(bad)
 
 
-@case("19 M1 label with trailing newline is a usage error")
+@case("19 label with trailing newline is a usage error")
 def _():
     reset()
     assert heavy("acquire", "test:foo\n")[0] == 2
     assert heavy("acquire", "test:foo")[0] == 0
 
 
-@case("20 M2 pending_holder: cleared on deny and stop, TTL, capped, no misattribution")
+@case("20 pending_holder: cleared on deny and stop, TTL, capped, no misattribution")
 def _():
     reset()
     start("W1", "dev-worker")
@@ -453,7 +453,7 @@ def _():
     assert len(state()["pending_holder"]) == 50
 
 
-@case("21 M3 v1 worker record upgrades to last_seen = now, no runtime fields")
+@case("21 worker record without last_seen gets last_seen = now, no runtime fields")
 def _():
     reset()
     with open(g.STATE, "w") as f:
@@ -463,7 +463,7 @@ def _():
     assert rec["last_seen"] == CLOCK[0] and "active_s" not in rec, rec
 
 
-@case("22 M4 wrong-shaped state.json is reset once with one ERROR line")
+@case("22 wrong-shaped state.json is reset once with one ERROR line")
 def _():
     reset()
     for bad in ("[1]", '{"running": [1]}'):
@@ -602,7 +602,7 @@ def _():
     assert pre("W6", "dev-worker")[0] == 0
 
 
-@case("30 m1 an old reading cannot keep a stop state alive")
+@case("30 an old reading cannot keep a stop state alive")
 def _():
     reset()
     start("P1", "dev")
@@ -614,7 +614,7 @@ def _():
     assert pre("W1", "dev-worker")[0] == 0
 
 
-@case("31 m2 wrong-shaped inner entries: one ERROR, then clean")
+@case("31 wrong-shaped inner entries: one ERROR, then clean")
 def _():
     for bad in ('{"leases": {"a": 1}}', '{"reserved": [1]}', '{"leases": {"a": {"t": 1}}}'):
         reset()
@@ -883,7 +883,7 @@ def _():
     call("service", "need", "db", "qa:db")
     SVC.update({"api": 900.0, "db": 3000.0})
     code, out = heavy("acquire", "test:b")
-    assert code == 1 and "api" not in out and "search 1500MB" in out, out  # make down would stop the needed mongo
+    assert code == 1 and "api" not in out and "search 1500MB" in out, out  # make down would stop the needed db
     assert "service api: running 900MB, idle but its stop also stops a needed service" in call("status")[1]
     tick(3601)  # the session's declaration lapses after heavy_ttl_s
     assert "service web-dev: running 400MB, idle" in call("status")[1]
@@ -954,10 +954,19 @@ def _():
         with open(bad, "w") as f:
             f.write("{not json")
         g.SERVICES_FILE = bad
-        assert g.load_services() == {} and "ERROR services.json unreadable" in log()
+        assert g.load_services() == {} and log().count("ERROR services.json unreadable") == 1
+        g.load_services()
+        assert log().count("ERROR services.json unreadable") == 1  # once per version of the file, not per call
         with open(bad, "w") as f:
-            json.dump({"ok": {"containers": ["c"]}, "bad name": {}, "str": "x"}, f)
-        assert g.load_services() == {"ok": {"containers": ["c"], "repo": "", "stop": "", "start": ""}}
+            json.dump({"ok": {"containers": ["c"]}, "web": {"port": 3000, "stops": ["web"]}, "bad name": {"port": 1},
+                       "str": "x", "num": {"containers": 5}, "nums": {"containers": [1]}, "chars": {"containers": "x"},
+                       "stops5": {"containers": ["c"], "stops": 5}, "portstr": {"port": "3000"}, "portbool": {"port": True},
+                       "none": {"repo": "r"}}, f)
+        assert g.load_services() == {"ok": {"containers": ["c"], "repo": "", "stop": "", "start": ""},
+                                     "web": {"port": 3000, "stops": ["web"], "repo": "", "stop": "", "start": ""}}
+        assert log().count("left out") == 9, log()
+        g.load_services()
+        assert log().count("left out") == 9  # logged once for this version
     finally:
         g.SERVICES, g.SERVICES_FILE = keep, path
 

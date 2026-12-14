@@ -16,6 +16,7 @@ How software gets built here, by people and by coding agents: one set of rules, 
 - `skills/triad/`: the `/triad` orchestrator that runs Product, Dev and QA on a feature request.
 - `governor/`: the Resource Governor (`governor.py`), its self-check (`selfcheck.py`), limits (`config.json`) and an example list of local services (`services.example.json`).
 - `hooks/`: the delivery-check hook, which has the main session run the Delivery Lead after every loop, and its self-check.
+- `tests/`: a self-check for `setup.sh` that runs it into temp homes.
 - `review/`, `.claude/commands/`, `codex/prompts/`: the code review guide and its entry points.
 
 ## Setup
@@ -45,9 +46,10 @@ Start work in Claude Code with `/triad <feature request>`.
 ```
 python3 governor/selfcheck.py
 python3 hooks/delivery-check-test.py
+bash tests/setup-test.sh
 ```
 
-Both use temp directories, fake vitals and a fake clock, and exit 0 only when every case passes.
+They use temp directories (the Governor check also fake vitals and a fake clock) and never touch your `~/.claude`; each exits 0 only when every case passes.
 
 ## Planned for the next release
 

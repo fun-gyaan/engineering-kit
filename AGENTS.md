@@ -139,7 +139,7 @@ The bus is `.triad/bus.jsonl` in the project root. One JSON object per line:
   - `priority set <prefix>...` / `priority clear`: priority lanes, one lease-name prefix per line in `GOVERNOR_DIR/priority` (e.g. `test:my-app-claim`), shown in `status`. While a request matching a prefix was denied within the last 10 minutes, a new lease for any non-matching name is denied with `GOVERNOR: priority work waiting (<prefix>)`. Held leases are never revoked; the floor of one still admits a priority request when nothing is held. Set by the Delivery Lead.
   - One-call pattern: `python3 ~/.claude/governor/governor.py heavy acquire test:my-app && { pnpm test; rc=$?; python3 ~/.claude/governor/governor.py heavy release test:my-app; exit $rc; }`. Steps longer than the Bash timeout use separate acquire, run and release calls; release is still mandatory on failure.
 - Self-check: `python3 ~/.claude/governor/selfcheck.py [candidate governor.py]` (fake vitals and clock, temp dir, exit 0 = all pass).
-- `GOVERNOR_DIR` (default: the script's directory) selects where state.json, state.lock, governor.log, config.json and services.json live.
+- `GOVERNOR_DIR` (default: the script's directory) selects where state.json, state.lock, governor.log, config.json, services.json and services.logged (which services.json version was last logged as broken) live.
 - Config keys:
 
 | Key | Default | Meaning |
@@ -202,7 +202,7 @@ Every orchestrator and principal follows this.
 11. Live checks run as a real user through the UI on a fresh stack (headless browser, local test session, never the owner's login), per win as it passes and again for the whole release at the end; the release run repeats every win's UI flows together. Never write to a shared demo or production environment; local services that point at one are never triggered to write.
 
 **Fold, push, clean (after every phase)**
-12. When a round's wins pass QA: fold them onto the agreed release branches (cherry-pick, resolve conflicts keeping both sides' intent), run the combined full suite, and only then push, and only to the agreed branches, never to the default branch, and only when the owner says so. Pull requests are opened by the owner unless agreed otherwise.
+12. When a round's wins pass QA: fold them onto the agreed release branches (cherry-pick, resolve conflicts keeping both sides' intent), run the combined full suite, and only then push, and only to the agreed branches, never to the default branch, and only when the owner says so. Agents never open pull requests; the owner opens them.
 13. Then clean up at once: remove each folded worktree and its local scratch branch (`git worktree remove`, `git branch -D`), after confirming with `git cherry` that its content is on the release branch. Leave worktrees you did not create alone.
 
 **Report**

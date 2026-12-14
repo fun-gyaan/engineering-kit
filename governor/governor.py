@@ -14,7 +14,7 @@
   governor.py service need|release <service> <agent-label>   declare which local service a live agent uses
 
 Heavy kinds: typecheck test build install docker-build restore make-start seed.
-GOVERNOR_DIR (default: this script's directory) holds state.json, state.lock, governor.log, config.json, services.json.
+GOVERNOR_DIR (default: this script's directory) holds state.json, state.lock, governor.log, config.json, services.json, services.logged.
 Deny = exit code 2 with the reason on stderr. Any internal error fails open (exit 0)
 so a governor bug never blocks Claude Code.
 """
@@ -88,7 +88,8 @@ def load_services():
     containers: Docker names (exact, or prefix when ending in "-"), or port: a dev server found by its listening TCP port;
     repo: where the commands run; stop/start: the project's own documented commands;
     stops (optional): every service the stop command takes down (default: the service itself).
-    A missing file gives no services; unreadable JSON gives no services and an ERROR log line."""
+    A missing file gives no services. Unreadable JSON gives no services and an invalid entry is left out; each
+    problem is logged once per version of the file (hooks run on every tool call)."""
     try:
         with open(SERVICES_FILE) as f:
             raw = json.load(f)
@@ -97,16 +98,47 @@ def load_services():
     except FileNotFoundError:
         return {}
     except Exception as e:
+        log_services_problems([f"unreadable: {e!r}"])
+        return {}
+
+    def strs(v):
+        return isinstance(v, list) and all(isinstance(x, str) and x for x in v)
+
+    out, problems = {}, []
+    for name, v in raw.items():
+        ok = re.fullmatch(r"[A-Za-z0-9._-]{1,80}", name) and isinstance(v, dict) \
+            and ("containers" in v or "port" in v) \
+            and ("containers" not in v or strs(v["containers"])) and ("stops" not in v or strs(v["stops"])) \
+            and ("port" not in v or (type(v["port"]) is int and 0 < v["port"] < 65536))
+        if not ok:
+            problems.append(f"entry {name!r} left out: needs containers (list of names) or port (int), stops a list of names")
+            continue
+        out[name] = {**v, **{k: str(v.get(k) or "") for k in ("repo", "stop", "start")}}
+    if problems:
+        log_services_problems(problems)
+    return out
+
+
+def log_services_problems(problems):
+    """Log services.json problems once per version of the file (mtime and size), never on every hook call."""
+    marker = os.path.join(HERE, "services.logged")
+    try:
+        st = os.stat(SERVICES_FILE)
+        sig = f"{SERVICES_FILE} {st.st_mtime_ns} {st.st_size}"
         try:
-            log(f"ERROR services.json unreadable: {e!r}")
+            with open(marker) as f:
+                if f.read() == sig:
+                    return
         except OSError:
             pass
-        return {}
-    out = {}
-    for name, v in raw.items():
-        if re.fullmatch(r"[A-Za-z0-9._-]{1,80}", name) and isinstance(v, dict):
-            out[name] = {**v, **{k: str(v.get(k) or "") for k in ("repo", "stop", "start")}}
-    return out
+        for p in problems:
+            log(f"ERROR services.json {p}")
+        tmp = marker + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(sig)
+        os.replace(tmp, marker)
+    except OSError:
+        pass
 
 
 SERVICES = load_services()
@@ -148,7 +180,7 @@ def read_vitals(st, cfg):
 
 
 def docker_free_mb(st, cfg):
-    """Free memory inside Docker Desktop's VM (where Mongo/backend live); None when Docker isn't running."""
+    """Free memory inside Docker Desktop's VM (where the local services live); None when Docker isn't running."""
     cached = st.get("docker")
     if cached and now() - cached["t"] < cfg["docker_cache_s"]:
         return cached["free_mb"]

@@ -38,36 +38,45 @@ put "$KIT/codex/prompts/review.md" "$HOME/.codex/prompts/review.md"
 
 # Claude Code reads ~/.claude/CLAUDE.md; it pulls in AGENTS.md by reference.
 touch "$CLAUDE/CLAUDE.md"
-grep -qxF '@~/.claude/AGENTS.md' "$CLAUDE/CLAUDE.md" || printf '@~/.claude/AGENTS.md\n' >> "$CLAUDE/CLAUDE.md"
+if ! grep -qxF '@~/.claude/AGENTS.md' "$CLAUDE/CLAUDE.md"; then
+  [ -s "$CLAUDE/CLAUDE.md" ] && [ -n "$(tail -c 1 "$CLAUDE/CLAUDE.md")" ] && printf '\n' >> "$CLAUDE/CLAUDE.md"
+  printf '@~/.claude/AGENTS.md\n' >> "$CLAUDE/CLAUDE.md"
+fi
 
 python3 - "$CLAUDE/settings.json" <<'PY'
-import json, os, sys
-path = sys.argv[1]
+import json, os, re, sys, tempfile
+# Write through a symlinked settings.json to its target and keep the file's mode.
+path = os.path.realpath(sys.argv[1])
 try:
     with open(path) as f:
         cfg = json.load(f)
+    mode = os.stat(path).st_mode & 0o7777
 except FileNotFoundError:
-    cfg = {}
+    cfg, mode = {}, 0o644
 gov = "python3 ~/.claude/governor/governor.py"
 dc = 'python3 "$HOME/.claude/hooks/delivery-check.py"'
-wanted = [("PreToolUse", "*", f"{gov} pre"),
-          ("SubagentStart", None, f"{gov} start"), ("SubagentStart", None, dc),
-          ("SubagentStop", None, f"{gov} stop"), ("SubagentStop", None, dc),
-          ("UserPromptSubmit", None, dc), ("Stop", None, dc)]
+# Each kit hook is recognised by its script and verb, whatever form the path takes (~, $HOME or absolute).
+wanted = [("PreToolUse", "*", f"{gov} pre", r"governor/governor\.py[\"']?\s+pre\b"),
+          ("SubagentStart", None, f"{gov} start", r"governor/governor\.py[\"']?\s+start\b"),
+          ("SubagentStart", None, dc, r"hooks/delivery-check\.py\b"),
+          ("SubagentStop", None, f"{gov} stop", r"governor/governor\.py[\"']?\s+stop\b"),
+          ("SubagentStop", None, dc, r"hooks/delivery-check\.py\b"),
+          ("UserPromptSubmit", None, dc, r"hooks/delivery-check\.py\b"),
+          ("Stop", None, dc, r"hooks/delivery-check\.py\b")]
 hooks = cfg.setdefault("hooks", {})
-for event, matcher, command in wanted:
+for event, matcher, command, pattern in wanted:
     groups = hooks.setdefault(event, [])
-    if any(h.get("command") == command for g in groups for h in g.get("hooks", [])):
+    if any(re.search(pattern, h.get("command", "")) for g in groups for h in g.get("hooks", [])):
         continue
     entry = {"type": "command", "command": command}
     if command == dc:
         entry["timeout"] = 10
-    group = {"matcher": matcher, "hooks": [entry]} if matcher else {"hooks": [entry]}
-    groups.append(group)
-tmp = path + ".tmp"
-with open(tmp, "w") as f:
+    groups.append({"matcher": matcher, "hooks": [entry]} if matcher else {"hooks": [entry]})
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.")
+with os.fdopen(fd, "w") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
+os.chmod(tmp, mode)
 os.replace(tmp, path)
 PY
 
