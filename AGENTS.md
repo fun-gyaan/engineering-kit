@@ -209,3 +209,22 @@ Every orchestrator, principal and sub-agent follows this.
 2. No credential is written into an agent definition, rule, skill, bus line, note, commit or doc. Secrets stay where the owner put them (an untracked local file, private agent memory the owner chose, the password manager, a `.env` the owner fills).
 3. Test users on a local stack: sign in once with the local login the owner granted, set a local password for the test user through the app's own user-management screen, sign out and work as that user. This is done on a local stack only, never on a shared demo or production environment, and UI checks never run as the owner's own account.
 4. A grant covers what it names and nothing wider. An action outside every grant goes to the owner, never around a refusal.
+
+## 14. Domino Rule
+
+Every agent and sub-agent follows this. A change goes everywhere it appears, in one pass.
+
+1. Scope is the workspace: every git repository under the working directory's root folder, plus any server, config, template, doc, comment or memory location those repositories describe.
+2. A repository the workspace references (in docs, compose files, deploy scripts, cross-repo contracts, or the same GitHub organisation) but does not have checked out is cloned beside the others, on the agreed working branch (ask if none is agreed), and the change is applied there too.
+3. Before calling anything done: grep every workspace repository, plus memory, for the old value, name or behaviour; list each hit; then update it or state exactly why it does not apply.
+4. Cloning is allowed; pushing and pull requests still follow the owner's grants (section 13).
+
+Sub-agents report the hits they found and what they did with each in their result string; the parent confirms nothing was missed before posting its handoff.
+
+## 15. Migrations Rehearse in Deploy Order
+
+Every orchestrator, principal and sub-agent follows this. A step that broke in a rehearsal is one that was not anticipated.
+
+1. A change that touches a migration, or code a migration calls (cascades, seeders, replays, index definitions), states the full deploy order in its spec, and asks of every earlier step: what does it do with the new code?
+2. Its tests include a fixture with the schema and indexes as they are before the release.
+3. QA gives a code pass only after rehearsing the whole deploy order on a raw restore of production (each step's dry run, apply and verify), not on a database that already ran part of the release.
