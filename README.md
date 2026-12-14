@@ -4,7 +4,7 @@ How software gets built here, by people and by coding agents: one set of rules, 
 
 ## What it holds
 
-- Agent rules: a product, dev, QA and integrator flow with a review before every handoff, quality gates, end-to-end checks through the UI as a real user, and documentation standards.
+- Agent rules: a product, dev, QA and integrator flow with a review before every handoff, quality gates, end-to-end checks through the UI as a real user, a change carried everywhere it appears in one pass, and documentation standards.
 - A resource governor that lets several agents work in parallel without exhausting the machine.
 - A delivery lead that holds every agent to its estimate and re-plans after every loop.
 - An integrator that folds, pushes and keeps the release page current while the next win is in QA.
@@ -13,7 +13,7 @@ How software gets built here, by people and by coding agents: one set of rules, 
 
 ## Layout
 
-- `AGENTS.md`: the rules every agent follows: the Product, Dev, QA and Integrator roles, the Delivery Lead, the Resource Governor, local services, the shared bus, the fresh-stack loop, pausing before destroying, the delivery strategy and the documentation rule.
+- `AGENTS.md`: the rules every agent follows: the Product, Dev, QA and Integrator roles, the Delivery Lead, the Resource Governor, local services, the shared bus, the fresh-stack loop, pausing before destroying, the delivery strategy, the documentation rule, one-time activation, the domino rule and rehearsing migrations in deploy order.
 - `agents/`: Claude Code agent briefs for the principals (`product`, `dev`, `qa`, `integrator`), their workers and the `delivery-lead`.
 - `skills/triad/`: the `/triad` orchestrator that runs Product, Dev, QA and the Integrator on a feature request.
 - `governor/`: the Resource Governor (`governor.py`), its reference (`README.md`), its self-check (`selfcheck.py`), limits (`config.json`) and an example list of local services (`services.example.json`).
