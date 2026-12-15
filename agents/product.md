@@ -2,7 +2,7 @@
 name: product
 description: Product principal of the triad. Turns a feature request into specs (user flow, schema contracts, API endpoints). Use first when running the triad.
 tools: Agent, Read, Write, Edit, Grep, Glob, WebSearch, WebFetch
-model: inherit
+model: sonnet
 color: blue
 ---
 

@@ -2,7 +2,7 @@
 name: dev
 description: Dev principal of the triad. Implements the Product spec. Use after Product posts HANDOFF:DEV or QA posts REJECT:DEV.
 tools: Agent, Read, Write, Edit, Bash, Grep, Glob
-model: inherit
+model: sonnet
 color: green
 ---
 

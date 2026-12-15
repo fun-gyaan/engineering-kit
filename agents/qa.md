@@ -2,7 +2,7 @@
 name: qa
 description: QA principal of the triad. Verifies Dev output against the Product spec. Use after Dev posts HANDOFF:QA.
 tools: Agent, Read, Write, Edit, Bash, Grep, Glob, ToolSearch, mcp__playwright__browser_navigate, mcp__playwright__browser_navigate_back, mcp__playwright__browser_snapshot, mcp__playwright__browser_click, mcp__playwright__browser_type, mcp__playwright__browser_fill_form, mcp__playwright__browser_select_option, mcp__playwright__browser_press_key, mcp__playwright__browser_hover, mcp__playwright__browser_wait_for, mcp__playwright__browser_evaluate, mcp__playwright__browser_take_screenshot, mcp__playwright__browser_console_messages, mcp__playwright__browser_network_requests, mcp__playwright__browser_network_request, mcp__playwright__browser_resize, mcp__playwright__browser_tabs, mcp__playwright__browser_close, mcp__playwright__browser_handle_dialog, mcp__playwright__browser_file_upload
-model: inherit
+model: sonnet
 color: yellow
 ---
 

@@ -35,7 +35,7 @@ def post(p, typ, feature="f"):
 
 
 def hook(event, cwd, **extra):
-    ev = {"hook_event_name": event, "cwd": cwd, **extra}
+    ev = {"hook_event_name": event, "cwd": cwd, "session_id": "S", **extra}
     r = subprocess.run([sys.executable, HOOK], input=json.dumps(ev), capture_output=True, text=True,
                        env={**os.environ, "DELIVERY_CHECK_STATE": STATE, "GOVERNOR_DIR": GOV}, timeout=20)
     assert r.returncode == 0, r.stderr
@@ -55,6 +55,7 @@ def fresh(live_agent=False):
     running = {"x": {"last_seen": time.time()}} if live_agent else {}
     json.dump({"running": running, "leases": {}}, open(os.path.join(GOV, "state.json"), "w"))
     for p in PROJ:
+        hook("SubagentStart", PROJ[p], agent_type="product", agent_id="own")  # session S owns both buses
         assert hook("Stop", PROJ[p]) is None  # first look: baseline, history never alarms
 
 
@@ -183,6 +184,10 @@ def _():
     assert hook("UserPromptSubmit", PROJ["a"], session_id="T") is None
     assert blocks(hook("Stop", PROJ["a"], session_id="S"))  # still pending for its owner
     assert hook("Stop", PROJ["a"], session_id="S") is None
+    post("b", "REJECT")
+    hook("SubagentStop", PROJ["b"], agent_type="qa", agent_id="q")
+    assert hook("Stop", PROJ["b"], session_id="U") is None  # an unowned session never gets it
+    assert blocks(hook("Stop", PROJ["b"], session_id="S"))
 
 
 print(f"delivery-check-test: {len(PASSED)}/{len(PASSED)} passed ({HOOK})")

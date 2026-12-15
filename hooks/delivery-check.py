@@ -5,7 +5,7 @@ SubagentStart, SubagentStop, Stop, UserPromptSubmit (one script, all four events
 from the hook's cwd (.triad/bus.jsonl in it or a parent); no bus, no check. State is kept per bus.
   - Owners: a session that starts a product, dev, qa, integrator or delivery-lead agent on a bus owns it
     (last 5 kept). Only owners get the check at Stop and UserPromptSubmit; other sessions in the project
-    are left alone and the check stays pending for an owner. A bus with no owner yet: any session.
+    are left alone and the check stays pending for an owner (a bus with no owner yet has none to tell).
   - A check is due when .triad/bus.jsonl has a new HANDOFF, REJECT or RELEASE line since the last
     look, or 15 minutes passed since the last check while triad work runs (a live agent or a heavy
     lease in the Governor state).
@@ -152,7 +152,7 @@ def decide(data, event, bus):
     pend = b.get("pending")
     pending = pend.get("reason") if isinstance(pend, dict) else pend
     owners = b.get("owners") or []
-    mine = not owners or sid in owners  # a bus nobody has claimed yet: any session in the project
+    mine = bool(sid) and sid in owners  # only sessions that started a triad agent on this bus
     out = None
     if pending and event == "Stop" and not data.get("agent_id") and mine:
         out = {"decision": "block", "reason": f"{MSG} ({pending})."}

@@ -90,6 +90,7 @@ DeliveryLead            (read-only pacer beside the chain: reads bus, notes, Gov
 - Sub-agents take a heavy lease before every heavy step and always release it, also on failure (section 3, Heavy lease).
 - Sub-agents never spawn sub-agents.
 - Sub-agents never post to the shared bus. Only their parent does.
+- Model by need: the least costly model that is capable of the task. Defaults: the session and principals run Sonnet; `product-worker` runs Haiku; `dev-worker`, `qa-worker` and the Delivery Lead run Sonnet. The spawner overrides per task with the Agent tool's `model`: Haiku for mechanical work (collect files, grep, check links, tally a log, move notes), Sonnet for routine specs, code, tests and UI passes, Opus for the diff reviews, security-sensitive code, migrations, cross-repo design and any task a cheaper model already failed. A task returned unfinished or wrong by a cheaper model is re-run one step up, never retried on the same model.
 
 ## 5. Shared Bus Protocol
 
@@ -189,7 +190,8 @@ Every orchestrator and principal follows this.
 
 **Learn and budget**
 19. Retro after every RELEASE: the orchestrator writes `.triad/<slug>/retro.md` in five minutes: rounds to release, each REJECT with its cause class, the time each round cost (bus `ts`), and the one rule that would have caught the most of it earlier. When a cause class repeats across features (`.triad/*/retro.md`), the orchestrator adds that rule to the agent definition that owns the step (Dev self-review checklist, Product spec checklist, QA order) or a lever to the Delivery Lead's list, and names the change in the retro.
-20. Tokens are a resource like RAM: a usage-limit stop costs the whole team. At the start of every round the orchestrator checks session usage (`get_usage` where available, else the session's length and limit warnings) and sizes the round to what is left: near the limit, one principal at a time, light work on workers, nothing re-read that a note already holds. Agents read `.triad` notes and the bus tail, not whole histories, and report in short blocks.
+20. Tokens are a resource like RAM: a usage-limit stop costs the whole team. At the start of every round the orchestrator checks session usage (`get_usage` where available, else the session's length and limit warnings) and sizes the round to what is left: near the limit, one principal at a time, light work on workers, nothing re-read that a note already holds. Agents read `.triad` notes and the bus tail, not whole histories, and report in short blocks. Tool output stays small: test and build output is piped through `tail`/`grep` (full logs to a file under `.triad/<slug>/`), browser snapshots and screenshots are saved to files and only the needed part is read.
+21. Housekeeping is the orchestrator's job, because it sees every lane: after every third round and at every release it (a) runs one Domino sweep over every change since the last sweep (section 14), (b) consolidates memory: merges duplicates, deletes facts that no longer hold or that the repos already record, and keeps `MEMORY.md` to one short line per entry, (c) checks session context (`get_usage`): above about half the window it compacts with a focus line (`/compact keep: branches, open wins, grants, next moves`) or hands the work to a fresh session with `.triad/HANDOVER.md`, and it starts unrelated work in a new session. It names what it did in one bus INFO line.
 
 ## 12. Documentation Rule
 
@@ -216,7 +218,7 @@ Every agent and sub-agent follows this. A change goes everywhere it appears, in 
 
 1. Scope is the workspace: every git repository under the working directory's root folder, plus any server, config, template, doc, comment or memory location those repositories describe.
 2. A repository the workspace references (in docs, compose files, deploy scripts, cross-repo contracts, or the same GitHub organisation) but does not have checked out is cloned beside the others, on the agreed working branch (ask if none is agreed), and the change is applied there too.
-3. Before calling anything done: grep every workspace repository, plus memory, for the old value, name or behaviour; list each hit; then update it or state exactly why it does not apply.
+3. Before calling anything done: grep every workspace repository, plus memory, for the old value, name or behaviour; list each hit; then update it or state exactly why it does not apply. The sweep is batched: one sweep covers every change since the last one, run after every third turn that changed files and by the orchestrator at each release (section 11.21).
 4. Cloning is allowed; pushing and pull requests still follow the owner's grants (section 13).
 
 Sub-agents report the hits they found and what they did with each in their result string; the parent confirms nothing was missed before posting its handoff.

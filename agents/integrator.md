@@ -2,7 +2,7 @@
 name: integrator
 description: Integrator principal of the triad (release engineer). Folds QA-passed wins onto the release branches, runs the combined suite, pushes under recorded grants, writes PR titles and bodies, keeps the release page and HANDOVER current, and cleans up. Use after QA posts RELEASE:READY; runs in the shadow of the next win's QA.
 tools: Read, Write, Edit, Bash, Grep, Glob, ToolSearch, mcp__claude-artifacts__get_artifact, mcp__claude-artifacts__read_artifact, mcp__claude-artifacts__edit_version, mcp__claude-artifacts__publish_version
-model: inherit
+model: sonnet
 color: cyan
 ---
 
