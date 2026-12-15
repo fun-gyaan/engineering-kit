@@ -12,9 +12,13 @@
   governor.py priority set <prefix>...      priority lanes (one lease-name prefix per line in GOVERNOR_DIR/priority)
   governor.py priority clear                remove every priority lane
   governor.py service need|release <service> <agent-label>   declare which local service a live agent uses
+                 (<service>: a services.json name, simulator:<udid>|simulator:booted, port:<n> or container:<name>)
+  governor.py team     who works on what (also the last section of status): agents with their declarations and leases,
+                       every local resource (services, simulators, dev-server ports, other containers), the team board
 
 Heavy kinds: typecheck test build install docker-build restore make-start seed.
-GOVERNOR_DIR (default: this script's directory) holds state.json, state.lock, governor.log, config.json, services.json, services.logged.
+GOVERNOR_DIR (default: this script's directory) holds state.json, state.lock, governor.log, config.json, services.json, services.logged,
+probes.json (10 s cache of the read-only ps, lsof, simctl and docker probes).
 Deny = exit code 2 with the reason on stderr. Any internal error fails open (exit 0)
 so a governor bug never blocks Claude Code.
 """
@@ -34,6 +38,8 @@ LOG = os.path.join(HERE, "governor.log")
 CONFIG = os.path.join(HERE, "config.json")
 PRIORITY = os.path.join(HERE, "priority")
 SERVICES_FILE = os.path.join(HERE, "services.json")
+PROBES = os.path.join(HERE, "probes.json")
+PROBE_CACHE_S = 10  # ps, lsof, simctl and docker output is reused this long by every governor process
 PRIORITY_WAIT_S = 600  # a denied priority request holds non-priority leases back this long
 
 TEAMS = ("product", "dev", "qa", "integrator")
@@ -63,8 +69,13 @@ HEAVY_KINDS = ("typecheck", "test", "build", "install", "docker-build", "restore
 DOCKER_KINDS = ("docker-build", "restore", "make-start", "seed")
 LABEL_RE = re.compile(r"(%s):[A-Za-z0-9._/-]{1,80}" % "|".join(re.escape(k) for k in HEAVY_KINDS))
 ACQUIRE_RE = re.compile(r"governor\.py\s+heavy\s+acquire\s+([A-Za-z0-9._/:-]+)")
-NEED_RE = re.compile(r"governor\.py\s+service\s+need\s+([A-Za-z0-9._-]+)\s+([A-Za-z0-9._/:-]+)")
+NEED_RE = re.compile(r"governor\.py\s+service\s+need\s+([A-Za-z0-9._:-]+)\s+([A-Za-z0-9._/:-]+)")
 BYPASS_RE = re.compile(r"[ \t]*(?:/usr/bin/)?python3[ \t]+(\S+)[ \t]+heavy[ \t]+(release|status)([ \t]+[A-Za-z0-9._/:-]+)?[ \t]*")
+# Declarable resources outside services.json: a simulator, a dev server's port, an unregistered container.
+DECLARE_RE = re.compile(r"simulator:[A-Za-z0-9-]{1,64}|port:([1-9][0-9]{0,4})|container:[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# Listening processes that count as dev servers (lsof command names); Docker Desktop's own listener is not one:
+# its ports belong to containers, which are listed as containers.
+DEV_CMD_RE = re.compile(r"node|[Pp]ython[0-9.]*|ruby|java|go|bun|deno|php[0-9.]*|docker-proxy|uvicorn|gunicorn|esbuild")
 PENDING_MAX = 50
 HYSTERESIS_MAX_AGE_S = 60
 AGENT_MEASURE_S = 60      # agent price is measured at most this often, and only while no heavy lease is held
@@ -161,6 +172,17 @@ def log_services_problems(problems):
 
 
 SERVICES = load_services()
+
+
+def declarable(name):
+    """A services.json name, or simulator:<udid|booted>, port:<1-65535>, container:<name>."""
+    m = DECLARE_RE.fullmatch(name)
+    return name in SERVICES or bool(m and (m.group(1) is None or int(m.group(1)) < 65536))
+
+
+def service_of_container(name):
+    return next((k for k, v in SERVICES.items() for c in v.get("containers", [])
+                 if name == c or (c.endswith("-") and name.startswith(c))), None)
 
 
 def team_of(agent_type):
@@ -437,7 +459,8 @@ def normalize(st):
     if not isinstance(st["needs"], dict):
         st["needs"] = {}
     st["needs"] = {svc: {lab: n for lab, n in labs.items() if isinstance(n, dict) and isinstance(n.get("t"), (int, float))}
-                   for svc, labs in st["needs"].items() if svc in SERVICES and isinstance(labs, dict)}
+                   for svc, labs in st["needs"].items() if declarable(svc) and isinstance(labs, dict)}
+    st["needs"] = {svc: labs for svc, labs in st["needs"].items() if labs or svc in SERVICES}  # simulator:, port:, container: go when empty
     num = (int, float)
     la = st["learned"] if isinstance(st["learned"], dict) else {}
     if not isinstance(st["learned"], dict):
@@ -503,6 +526,12 @@ def cleanup(st, cfg):
             if v.get("aid") in running and t - v.get("t", 0) < cfg["reservation_ttl_s"]}
     st["pending_holder"] = pend
     st["priority_pending"] = {k: v for k, v in st["priority_pending"].items() if t - v < PRIORITY_WAIT_S}
+    for svc in [k for k in st["needs"] if k not in SERVICES]:  # session-held simulator:, port:, container: end after heavy_ttl_s
+        labs = {lab: n for lab, n in st["needs"][svc].items() if n.get("aid") != "session" or t - n["t"] < cfg["heavy_ttl_s"]}
+        if labs:
+            st["needs"][svc] = labs
+        else:
+            st["needs"].pop(svc)
 
 
 def is_stale(st, cfg, aid, rec):
@@ -737,34 +766,42 @@ def priority(args, st, cfg):
 # ---------- local services ----------
 
 def service_usage():
-    """{service: MB} for every registered service running now (docker stats; ps RSS for dev servers)."""
-    import subprocess
+    """{service: MB} for every registered service running now (docker stats; ps RSS for dev servers), through the probe cache."""
     out = {}
-    units = {"B": 1, "KiB": 1024, "kB": 1000, "MiB": 1024 ** 2, "MB": 1000 ** 2, "GiB": 1024 ** 3, "GB": 1000 ** 3}
-    try:
-        text = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"],
-                              capture_output=True, text=True, timeout=15).stdout
-    except Exception:
-        text = ""
-    for line in text.splitlines():
-        name, _, usage = line.partition("\t")
-        m = re.match(r"\s*([\d.]+)\s*([KMG]i?B|kB|B)", usage)
-        svc = next((k for k, v in SERVICES.items() for c in v.get("containers", [])
-                    if name == c or (c.endswith("-") and name.startswith(c))), None)
-        if svc and m:
-            out[svc] = out.get(svc, 0.0) + float(m.group(1)) * units.get(m.group(2), 1) / (1024 * 1024)
+    for name, used in docker_mem().items():
+        svc = service_of_container(name)
+        if svc:
+            out[svc] = out.get(svc, 0.0) + used
     for svc, v in SERVICES.items():
         if "port" not in v:
             continue
         try:
-            pids = subprocess.run(["lsof", "-nP", f"-iTCP:{v['port']}", "-sTCP:LISTEN", "-t"],
-                                  capture_output=True, text=True, timeout=5).stdout.split()
+            pids = probe(["lsof", "-nP", f"-iTCP:{v['port']}", "-sTCP:LISTEN", "-t"]).split()
             if pids:
-                rss = subprocess.run(["ps", "-o", "rss=", "-p", ",".join(pids)], capture_output=True, text=True, timeout=5).stdout
+                rss = probe(["ps", "-o", "rss=", "-p", ",".join(pids)])
                 out[svc] = sum(int(x) for x in rss.split()) / 1024
         except Exception:
             pass
     return out
+
+
+def docker_mem():
+    """{container: MB} for every running container (docker stats through the probe cache)."""
+    out = {}
+    units = {"B": 1, "KiB": 1024, "kB": 1000, "MiB": 1024 ** 2, "MB": 1000 ** 2, "GiB": 1024 ** 3, "GB": 1000 ** 3}
+    text = probe(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"], 15)
+    for line in text.splitlines():
+        name, _, usage = line.partition("\t")
+        m = re.match(r"\s*([\d.]+)\s*([KMG]i?B|kB|B)", usage)
+        if name and m:
+            out[name] = out.get(name, 0.0) + float(m.group(1)) * units.get(m.group(2), 1) / (1024 * 1024)
+    return out
+
+
+def service_needs(st, cfg, svc):
+    """Labels that declared a registered service, by its name or (dev servers) by port:<n>."""
+    v = SERVICES.get(svc, {})
+    return sorted(set(live_needs(st, cfg, svc)) | (set(live_needs(st, cfg, f"port:{v['port']}")) if "port" in v else set()))
 
 
 def live_needs(st, cfg, svc):
@@ -779,12 +816,12 @@ def idle_services(st, cfg, usage=None):
     """Running services whose stop command takes down nothing a live agent needs (its "stops" scope:
     a stop command that takes down a whole stack is offered only when no service in that stack is needed)."""
     def stoppable(svc):
-        return not any(live_needs(st, cfg, o) for o in SERVICES[svc].get("stops", [svc]))
+        return not any(service_needs(st, cfg, o) for o in SERVICES[svc].get("stops", [svc]))
     usage = service_usage() if usage is None else usage
     return [(svc, used) for svc, used in sorted(usage.items(), key=lambda x: -x[1]) if stoppable(svc)]
 
 
-AFTER_LOCK = []  # output that needs `docker stats`, run by main() after state.lock is released
+AFTER_LOCK = []  # output that runs docker, lsof, ps or simctl, run by main() after state.lock is released
 
 
 def defer_idle_hint(st, cfg):
@@ -807,13 +844,16 @@ def idle_hint(st, cfg):
 
 def service(args, st, cfg):
     sub = args[0] if args else ""
-    if sub not in ("need", "release") or len(args) != 3 or args[1] not in SERVICES \
+    if sub not in ("need", "release") or len(args) != 3 or not declarable(args[1]) \
             or not re.fullmatch(r"[A-Za-z0-9._/:-]{1,80}", args[2]):
         sys.stderr.write("usage: governor.py service need|release <service> <agent-label>\n"
-                         f"services: {' '.join(SERVICES) or '(none configured: copy services.example.json to services.json)'}\n")
+                         f"services: {' '.join(SERVICES) or '(none configured: copy services.example.json to services.json)'}\n"
+                         "also: simulator:<udid>|simulator:booted, port:<n>, container:<name>\n")
         return 2
     svc, label = args[1], args[2]
     pending = st["pending_holder"].pop(f"service:{svc}:{label}", None)
+    if svc.startswith("simulator:"):  # simctl prints UDIDs in upper case
+        svc = "simulator:booted" if svc.lower() == "simulator:booted" else svc.upper().replace("SIMULATOR:", "simulator:", 1)
     if sub == "release":
         st["needs"].get(svc, {}).pop(label, None)
         log(f"service release {svc} {label}")
@@ -822,8 +862,8 @@ def service(args, st, cfg):
     aid = pending["aid"] if pending and pending.get("aid") in st["running"] else "session"
     st["needs"].setdefault(svc, {})[label] = {"aid": aid, "t": now()}
     log(f"service need {svc} {label} holder {aid}")
-    v = SERVICES[svc]
-    print(f"service need {svc} {label} (if stopped, start it: {v['repo']}: {v['start']})")
+    v = SERVICES.get(svc)
+    print(f"service need {svc} {label} (if stopped, start it: {v['repo']}: {v['start']})" if v else f"service need {svc} {label}")
     return 0
 
 
@@ -929,7 +969,7 @@ def status(st, cfg):
         tag = " stale" if is_stale(st, cfg, aid, r) else ""
         print(f"  - {r['type']} {aid} {now() - r['start']:.0f}s, last seen {now() - r['last_seen']:.0f}s ago{tag}")
     snap = copy.deepcopy(st)
-    AFTER_LOCK.append(lambda: service_status(snap, cfg))
+    AFTER_LOCK.append(lambda: team_view(snap, cfg, service_status(snap, cfg)))
     return 0
 
 
@@ -937,11 +977,252 @@ def service_status(st, cfg):
     usage = service_usage()
     idle = {svc for svc, _ in idle_services(st, cfg, usage)}
     for svc in SERVICES:
-        who = live_needs(st, cfg, svc)
+        who = service_needs(st, cfg, svc)
         if svc in usage or who:
             state_txt = (f"running {usage[svc]:.0f}MB" if svc in usage else "stopped") + \
                 (f", needed by {' '.join(who)}" if who else ((", idle" if svc in idle else ", idle but its stop also stops a needed service") if svc in usage else ""))
             print(f"  service {svc}: {state_txt}  ({SERVICES[svc]['repo']}: stop {SERVICES[svc]['stop']}; start {SERVICES[svc]['start']})")
+    return usage
+
+
+# ---------- team view (read-only: it never stops or changes anything) ----------
+
+def probe(argv, timeout=5):
+    """Stdout of a read-only command ("" on failure), reused for PROBE_CACHE_S by every governor process (probes.json)."""
+    key, t, cache = "\0".join(argv), now(), {}
+    try:
+        with open(PROBES) as f:
+            cache = json.load(f)
+        hit = cache[key]
+        if 0 <= t - hit["t"] < PROBE_CACHE_S and isinstance(hit["out"], str):
+            return hit["out"]
+    except Exception:
+        pass
+    try:
+        import subprocess
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        out = ""
+    t = now()  # a slow command's answer is fresh from when it returns
+    tmp = f"{PROBES}.{os.getpid()}.tmp"
+    try:
+        keep = {k: v for k, v in cache.items() if isinstance(v, dict) and good_num(v.get("t")) and 0 <= t - v["t"] < PROBE_CACHE_S} \
+            if isinstance(cache, dict) else {}
+        keep[key] = {"t": t, "out": out}
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:  # ps lines: owner only
+            json.dump(keep, f)
+        os.replace(tmp, PROBES)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return out
+
+
+def etime_s(text):
+    """ps etime ([[dd-]hh:]mm:ss) in seconds; None if unreadable."""
+    try:
+        days, _, rest = text.strip().rpartition("-")
+        parts = [int(x) for x in rest.split(":")]
+        if len(parts) > 3:
+            return None
+        while len(parts) < 3:
+            parts.insert(0, 0)
+        return int(days or 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+    except ValueError:
+        return None
+
+
+def age(sec):
+    if sec is None:
+        return "age n/a"
+    sec = int(sec)
+    if sec >= 86400:
+        return f"up {sec // 86400}d{sec % 86400 // 3600}h"
+    return f"up {sec // 3600}h{sec % 3600 // 60:02d}m" if sec >= 3600 else f"up {sec // 60}m"
+
+
+def processes():
+    """{pid: (ppid, rss MB, age s, command line)} for every process."""
+    out = {}
+    for line in probe(["ps", "-axo", "pid=,ppid=,rss=,etime=,command="]).splitlines():
+        parts = line.split(None, 4)
+        if len(parts) == 5 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+            out[int(parts[0])] = (int(parts[1]), int(parts[2]) / 1024, etime_s(parts[3]), parts[4])
+    return out
+
+
+def tree_mb(procs, root):
+    kids = {}
+    for pid, p in procs.items():
+        kids.setdefault(p[0], []).append(pid)
+    total, todo, seen = 0.0, [root], set()
+    while todo:
+        pid = todo.pop()
+        if pid in seen or pid not in procs:
+            continue
+        seen.add(pid)
+        total += procs[pid][1]
+        todo += kids.get(pid, [])
+    return total
+
+
+def listening_ports():
+    """{port: (pid, command)} for TCP listeners whose command is a dev process (DEV_CMD_RE)."""
+    out, pid, cmd = {}, None, ""
+    for line in probe(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "+c", "0", "-Fpcn"]).splitlines():
+        tag, val = line[:1], line[1:]
+        if tag == "p":
+            pid, cmd = (int(val) if val.isdigit() else None), ""
+        elif tag == "c":
+            cmd = val
+        elif tag == "n" and pid is not None and DEV_CMD_RE.fullmatch(cmd):
+            port = val.rpartition(":")[2]
+            if port.isdigit():
+                out.setdefault(int(port), (pid, cmd))
+    return out
+
+
+def cwds(pids):
+    """{pid: cwd} through one lsof call."""
+    out, pid = {}, None
+    if not pids:
+        return out
+    for line in probe(["lsof", "-a", "-p", ",".join(map(str, sorted(pids))), "-d", "cwd", "-Fn"]).splitlines():
+        if line[:1] == "p":
+            pid = int(line[1:]) if line[1:].isdigit() else None
+        elif line[:1] == "n" and pid is not None:
+            out[pid] = line[1:]
+    return out
+
+
+def booted_simulators():
+    """[(udid, name, runtime)] from simctl's JSON list of booted devices."""
+    try:
+        devices = json.loads(probe(["xcrun", "simctl", "list", "devices", "booted", "-j"], 10) or "{}").get("devices", {})
+        return [(d["udid"], d.get("name", "?"), rt.rpartition(".")[2]) for rt, ds in devices.items() for d in ds
+                if isinstance(d, dict) and d.get("state") == "Booted" and isinstance(d.get("udid"), str)]
+    except (ValueError, AttributeError, TypeError):
+        return []
+
+
+def workspace_root():
+    """Nearest directory from the cwd upward that holds .triad/ (None outside a triad project)."""
+    d = os.getcwd()
+    while True:
+        if os.path.isdir(os.path.join(d, ".triad")):
+            return d
+        if os.path.dirname(d) == d:
+            return None
+        d = os.path.dirname(d)
+
+
+def where(path, root):
+    path, root = os.path.realpath(path), root and os.path.realpath(root)
+    if root and (path + "/").startswith(root.rstrip("/") + "/") and path != root:
+        parts = os.path.relpath(path, root).split(os.sep)
+        return "repo " + "/".join(parts[:2] if parts[0].startswith(".") else parts[:1])  # .worktrees/<name>
+    home = os.path.expanduser("~")
+    return "cwd " + ("~" + path[len(home):] if path.startswith(home + "/") else path)
+
+
+def declared(st, cfg, *names):
+    who = sorted({lab for n in names for lab in live_needs(st, cfg, n)})
+    return "declared by " + " ".join(who) if who else "undeclared"
+
+
+def team_resources(st, cfg, usage=None):
+    """One line per running local resource the team could be using, each with its declarations."""
+    lines, procs = [], processes()
+    ups = dict(line.split("\t", 1) for line in probe(["docker", "ps", "--format", "{{.Names}}\t{{.Status}}"]).splitlines() if "\t" in line)
+    listen = listening_ports()
+    for svc, used in sorted((service_usage() if usage is None else usage).items()):
+        v = SERVICES.get(svc, {})
+        up = next((u for name, u in sorted(ups.items()) if service_of_container(name) == svc), None)
+        if "port" in v and v["port"] in listen and listen[v["port"]][0] in procs:
+            up = age(procs[listen[v["port"]][0]][2])
+        who = service_needs(st, cfg, svc)
+        lines.append(f"service {svc}: {used:.0f}MB, {up or 'age n/a'}, " + ("declared by " + " ".join(who) if who else "undeclared"))
+    sims = booted_simulators()
+    for udid, name, rt in sims:
+        root = next((pid for pid, p in procs.items() if "launchd_sim" in p[3] and udid in p[3]), None)
+        mem = f"{tree_mb(procs, root):.0f}MB, {age(procs[root][2])}" if root else "memory n/a"
+        lines.append(f"simulator {name} ({rt}, {udid}): booted, {mem}, {declared(st, cfg, 'simulator:' + udid, 'simulator:booted')}")
+    sim_needs = [k for k in st["needs"] if k.startswith("simulator:")]
+    for pid, p in sorted(procs.items()):
+        if p[3].split(" -")[0].endswith("/Simulator.app/Contents/MacOS/Simulator"):
+            lines.append(f"app Simulator (pid {pid}): {p[1]:.0f}MB, {age(p[2])}, {declared(st, cfg, *sim_needs)}")
+    taken = {v["port"] for v in SERVICES.values() if "port" in v}
+    ports = {port: pc for port, pc in listen.items() if port not in taken}
+    dirs, root = cwds({pid for pid, _ in ports.values()}), workspace_root()
+    for port, (pid, cmd) in sorted(ports.items()):
+        p = procs.get(pid)
+        started = time.strftime("%H:%M", time.localtime(now() - p[2])) if p and p[2] is not None else "?"
+        mem = f"{tree_mb(procs, pid):.0f}MB, {age(p[2])} since {started}" if p else "memory n/a"
+        loc = (", " + where(dirs[pid], root)) if pid in dirs else ""
+        lines.append(f"port :{port} {cmd} (pid {pid}{loc}): {mem}, {declared(st, cfg, 'port:' + str(port))}")
+    mem = docker_mem()
+    for name, up in sorted(ups.items()):
+        if name and not service_of_container(name):
+            used = f"{mem[name]:.0f}MB" if name in mem else "memory n/a"
+            lines.append(f"container {name}: {used}, {up or 'status n/a'}, {declared(st, cfg, 'container:' + name)}")
+    return lines
+
+
+def team_board():
+    """[(agent, step, eta)] from the nearest .triad/team-board.md from the cwd upward (empty when there is none)."""
+    d = os.getcwd()
+    while not os.path.isfile(os.path.join(d, ".triad", "team-board.md")):
+        if os.path.dirname(d) == d:
+            return []
+        d = os.path.dirname(d)
+    try:
+        with open(os.path.join(d, ".triad", "team-board.md"), encoding="utf-8") as f:
+            rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in f if line.lstrip().startswith("|")]
+    except (OSError, ValueError):
+        return []
+    sep = lambda r: any(r) and all(re.fullmatch(r":?-+:?", c) for c in r if c)
+    head = [h.lower() for h in rows[0]] if len(rows) > 1 and sep(rows[1]) else []  # a header is the row above |---|
+    eta = next((i for i, h in enumerate(head) if h.startswith("eta")), None)
+    cut = lambda text, n: text if len(text) <= n else text[:n - 3] + "..."
+    return [(cut(r[0], 30), cut(r[1] if len(r) > 1 else "", 90), cut(r[eta] if eta is not None and eta < len(r) else "", 40))
+            for r in rows[1 if head else 0:] if r and not sep(r)]
+
+
+def team_view(st, cfg, usage=None):
+    t = now()
+    print("team (who works on what; read-only, probes cached 10 s)")
+    owned, leases = {}, {}
+    for svc, labs in st["needs"].items():
+        for lab, n in labs.items():
+            if n.get("aid") != "session" or t - n["t"] < cfg["heavy_ttl_s"]:
+                owned.setdefault(n.get("aid"), []).append(f"{svc} ({lab})")
+    for label, l in st["leases"].items():
+        leases.setdefault(l["holder"], []).append(label)
+    rows = [(aid, f"{r['type']} {aid}, started {time.strftime('%H:%M', time.localtime(r['start']))}, "
+                  f"last seen {t - r['last_seen']:.0f}s ago" + (" stale" if is_stale(st, cfg, aid, r) else ""))
+            for aid, r in sorted(st["running"].items(), key=lambda x: x[1]["start"])]
+    if "session" in owned or "session" in leases:
+        rows.append(("session", "session (main conversation)"))
+    for aid, text in rows:
+        print(f"  agent {text}: services {', '.join(sorted(owned.get(aid, []))) or 'none'}; "
+              f"leases {', '.join(sorted(leases.get(aid, []))) or 'none'}")
+    if not rows:
+        print("  no agents registered")
+    for line in team_resources(st, cfg, usage):
+        print("  resource " + line)
+    board = team_board()
+    if board:
+        print("  board (.triad/team-board.md): agent | step | ETA")
+        for agent, step, eta in board:
+            print(f"    {agent} | {step} | {eta}")
+
+
+def team(st, cfg):
+    snap = copy.deepcopy(st)
+    AFTER_LOCK.append(lambda: team_view(snap, cfg))
+    return 0
 
 
 def main(argv, stdin):
@@ -986,13 +1267,15 @@ def main(argv, stdin):
             code = priority(argv[1:], st, cfg)
         elif cmd == "service":
             code = service(argv[1:], st, cfg)
+        elif cmd == "team":
+            code = team(st, cfg)
         else:
             code = {"pre": on_pre, "start": on_start, "stop": on_stop}[cmd](ev, st, cfg)
         tmp = STATE + ".tmp"
         with open(tmp, "w") as f:
             json.dump(st, f)
         os.replace(tmp, STATE)
-    for show in AFTER_LOCK:  # docker stats and lsof run here, outside state.lock
+    for show in AFTER_LOCK:  # the docker, lsof, ps and simctl probes run here, outside state.lock
         show()
     return code or 0
 

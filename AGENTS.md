@@ -73,7 +73,7 @@ DeliveryLead            (read-only pacer beside the chain: reads bus, notes, Gov
 ### Local services (principals)
 - Principals confer with the Governor about stopping services that are not in use, to free memory so work moves faster.
 - Local services are the ones the user lists in `~/.claude/governor/services.json` (an example is `governor/services.example.json` in this kit). Each entry has `containers` or `port`, `repo`, `stop`, `start`, and optionally `stops`: every service its stop command takes down.
-- Before a heavy step, declare each local service the step uses: `governor.py service need <service> <agent-label>` (the service is a name from `services.json`; label e.g. `qa:<feature>`). Release with `service release <service> <agent-label>` when done; a declaration ends with the agent (SubagentStop), the session's own after heavy_ttl_s.
+- Before a heavy step, declare each local service the step uses: `governor.py service need <service> <agent-label>` (the service is a name from `services.json`, or `simulator:<udid>` / `simulator:booted`, `port:<n>` for a dev server, `container:<name>` for a container not in `services.json`; label e.g. `qa:<feature>`). Release with `service release <service> <agent-label>` when done; a declaration ends with the agent (SubagentStop), the session's own after heavy_ttl_s.
 - `status` lists running services with their memory, who needs them, and flags idle ones: running, and its stop command's scope holds nothing a live agent declared. Example: a stack-wide `make down` also stops the search service, so the database is idle only when none of the stack is declared. A heavy lease denied for memory names the idle services, the memory each would free and the project's own stop command.
 - When the Governor names idle services, stop them with each project's own documented command, as given in `services.json`, and post an INFO line on the bus naming what you stopped. Before a step needs a stopped service, start it with its `start` command from `services.json` and declare need.
 - Never stop a service another live agent has declared, directly or inside the stop command's scope. Idle is judged from declarations only: before stopping, check the bus and active `.triad/<slug>/` notes for running work that uses it without having declared, and leave such a service running.
@@ -129,7 +129,7 @@ The bus is `.triad/bus.jsonl` in the project root. One JSON object per line:
   - `heavy acquire <kind>:<name>`: exit 0 granted, 1 denied (wait 30 s, 60 s, 120 s and retry, about 10 min cap, or do the step later), 2 usage error. Name it by repo or worktree, e.g. `typecheck:my-app`.
   - `heavy release <kind>:<name>`: exit 0 always; allowed even under GOVERNOR STOP (one line, nothing chained).
   - One-call pattern: `python3 ~/.claude/governor/governor.py heavy acquire test:my-app && { pnpm test; rc=$?; python3 ~/.claude/governor/governor.py heavy release test:my-app; exit $rc; }`. Steps longer than the Bash timeout use separate acquire, run and release calls; release is still mandatory on failure.
-  - `service need|release <service> <agent-label>` (section 3, Local services); `status` and `heavy status` for live state; `priority set|clear` (Delivery Lead only).
+  - `service need|release <service> <agent-label>` (section 3, Local services); `status` and `heavy status` for live state; `team` for who works on what (agents, their declarations and leases, every running local resource); `priority set|clear` (Delivery Lead only).
 
 ## 9. Fresh-Stack Loop
 

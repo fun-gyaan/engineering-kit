@@ -39,9 +39,14 @@ g.now = lambda: CLOCK[0]
 g.read_vitals = lambda st, cfg: (V["cpu"], V["host"])
 g.docker_free_mb = lambda st, cfg: V["docker"]
 SVC = {}  # fake running services {name: MB}
+REAL_USAGE = g.service_usage
 g.service_usage = lambda: dict(SVC)
 RSS = [None]  # fake Claude process-tree RSS in MB (None: not measurable, config agent_mb stands)
 g.agent_rss_mb = lambda: RSS[0]
+PROBE = {}  # fake read-only command output for the team view {command prefix: stdout}; anything else gives ""
+REAL_PROBE = getattr(g, "probe", None)
+g.probe = lambda argv, timeout=5: next((v for k, v in PROBE.items() if " ".join(argv).startswith(k)), "")
+os.chdir(TMP)  # no .triad/ above the temp dir: no workspace root, no team board unless a case makes one
 LIVE_GOV = "python3 ~/.claude/governor/governor.py"
 
 
@@ -59,6 +64,7 @@ def reset(cpu=10.0, host=12000.0, docker=4000.0):
             os.remove(f)
     V.update(cpu=cpu, host=host, docker=docker)
     SVC.clear()
+    PROBE.clear()
     RSS[0] = None
     CLOCK[0] += 10
 
@@ -1249,6 +1255,213 @@ def _():
         for f in (g.LOG + ".1", g.LOG + ".rotate.lock"):
             if os.path.exists(f):
                 os.remove(f)
+
+
+UDID = "1A2B3C4D-0000-4000-8000-00000000ABCD"
+FAKE_PS = """    1     0   1024 9-00:00:00 /sbin/launchd
+  500     1 307200    02:05:00 /Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator -psn_0
+  600     1  51200    01:30:00 /Library/Developer/CoreSimulator/Volumes/iOS/launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/%s/data/var/run/launchd_bootstrap.plist
+  601   600 102400    01:29:00 /Library/Developer/CoreSimulator/Volumes/iOS/SpringBoard
+  700     1 524288       45:10 node /repo/node_modules/.bin/expo start
+  701   700  10240       45:00 node metro-worker
+  800     1  20480 1-02:03:04 /usr/bin/python3 -m http.server 8765
+  900     1 409600    03:00:00 /Applications/Docker.app/Contents/MacOS/com.docker.backend
+  950     1  40960       10:00 node vite --port 3000
+""" % UDID
+FAKE_LSOF = "p700\ncnode\nf20\nn*:8081\nf21\nn[::1]:8081\np800\ncpython3.12\nf3\nn127.0.0.1:8765\n" \
+            "p900\nccom.docker.backend\nf10\nn*:6379\np950\ncnode\nf5\nn*:3000\n"
+FAKE_SIMCTL = json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+    {"udid": UDID, "name": "iPhone 16 Pro", "state": "Booted"}]}})
+
+
+def fake_team(ws=None):
+    PROBE.update({"ps -axo": FAKE_PS, "lsof -nP -iTCP -sTCP:LISTEN": FAKE_LSOF, "xcrun simctl": FAKE_SIMCTL,
+                  "lsof -a -p": "p700\nfcwd\nn%s/wms-app\np800\nfcwd\nn/opt/scans\n" % (ws or "/elsewhere"),
+                  "docker stats": "example-db\t300MiB / 8GiB\nmystery-pg\t64MiB / 8GiB\n",
+                  "docker ps": "example-db\tUp 2 hours\nmystery-pg\tUp 5 minutes\n"})
+
+
+@case("61 service need|release takes simulator:, port: and container: kinds; the agent owns them until it stops")
+def _():
+    reset()
+    start("D1", "dev")
+    for res in ("simulator:" + UDID, "port:8081", "container:mystery-pg"):
+        pre("D1", "dev", tool="Bash", command=f"{LIVE_GOV} service need {res} dev:wms")
+        code, out = call("service", "need", res, "dev:wms")
+        assert code == 0 and f"service need {res} dev:wms" in out, (code, out)
+    pre("D1", "dev")  # a later hook call keeps them (normalize)
+    needs = state()["needs"]
+    for res in ("simulator:" + UDID, "port:8081", "container:mystery-pg"):
+        assert needs[res]["dev:wms"]["aid"] == "D1", needs
+    assert call("service", "release", "port:8081", "dev:wms")[0] == 0 and "port:8081" not in state()["needs"]
+    for bad in ("port:70000", "port:0", "simulator:", "nonsense:1", "container:-x"):
+        assert call("service", "need", bad, "dev:wms")[0] == 2, bad
+    pre("D1", "dev", tool="Bash", command=f"{LIVE_GOV} service need simulator:{UDID.lower()} dev:wms")
+    call("service", "need", "simulator:" + UDID.lower(), "dev:wms")  # simctl prints UDIDs in upper case
+    assert ("simulator:" + UDID) in state()["needs"] and ("simulator:" + UDID.lower()) not in state()["needs"]
+    stop("D1")
+    assert not any(state()["needs"].get(k) for k in ("simulator:" + UDID, "container:mystery-pg")), state()["needs"]
+    assert not any(k.startswith(("simulator:", "port:", "container:")) for k in state()["needs"]), state()["needs"]
+    call("service", "need", "container:left-behind", "dev:gone")  # the session's own declaration
+    tick(g.load_config()["heavy_ttl_s"] + 1)
+    pre()
+    assert "container:left-behind" not in state()["needs"], state()["needs"]  # ends after heavy_ttl_s
+    SVC.update({"web-dev": 40.0})  # a registered dev server declared by its port is needed, never idle
+    call("service", "need", "port:3000", "qa:web")
+    out = call("status")[1]
+    assert "service web-dev: running 40MB, needed by qa:web" in out, out
+
+
+@case("62 team: agents with their declarations and leases; simulators, Simulator app, dev ports, other containers")
+def _():
+    reset(host=16000)
+    fake_team()
+    SVC.update({"db": 300.0})
+    start("D1", "dev")
+    acquire_as("D1", "dev", "build:wms-app")
+    pre("D1", "dev", tool="Bash", command=f"{LIVE_GOV} service need simulator:booted dev:wms")
+    call("service", "need", "simulator:booted", "dev:wms")
+    call("service", "need", "db", "qa:x")
+    held = []
+    plain = g.probe
+
+    def probe_checks_lock(argv, timeout=5):
+        import fcntl as f
+        with open(g.LOCK, "a") as lk:
+            try:
+                f.flock(lk, f.LOCK_EX | f.LOCK_NB)
+                f.flock(lk, f.LOCK_UN)
+                held.append(False)
+            except OSError:
+                held.append(True)
+        return plain(argv, timeout)
+    g.probe = probe_checks_lock
+    try:
+        code, out = call("team")
+    finally:
+        g.probe = plain
+    assert code == 0 and held and not any(held), (code, held)
+    assert re.search(r"agent dev D1, started \d\d:\d\d, last seen \d+s ago: services simulator:booted \(dev:wms\); leases build:wms-app", out), out
+    assert "agent session (main conversation): services db (qa:x); leases none" in out, out
+    assert "resource service db: 300MB, Up 2 hours, declared by qa:x" in out, out
+    assert f"resource simulator iPhone 16 Pro (iOS-26-5, {UDID}): booted, 150MB, up 1h30m, declared by dev:wms" in out, out
+    assert "resource app Simulator (pid 500): 300MB, up 2h05m, declared by dev:wms" in out, out
+    assert "resource port :8081 node (pid 700, cwd /elsewhere/wms-app): 522MB, up 45m since " in out and out.count(":8081") == 1, out
+    assert "resource port :8765 python3.12 (pid 800, cwd /opt/scans): 20MB, up 1d2h" in out and "undeclared" in out, out
+    assert ":6379" not in out and ":3000" not in out, out  # Docker Desktop's listener; web-dev is a registered port service
+    assert "resource container mystery-pg: 64MB, Up 5 minutes, undeclared" in out and "container example-db" not in out, out
+    assert "resource service web-dev" not in out, out
+    SVC.update({"web-dev": 40.0})  # a registered dev server's age is its listening process's age
+    assert "resource service web-dev: 40MB, up 10m, undeclared" in call("team")[1]
+    SVC.pop("web-dev")
+    heavy("release", "build:wms-app")
+    tick(g.load_config()["stale_agent_s"] + 1)
+    out = call("team")[1]
+    assert re.search(r"agent dev D1, .* ago stale: services simulator:booted \(dev:wms\); leases none", out), out
+    tick(g.load_config()["heavy_ttl_s"])
+    assert "agent session" not in call("team")[1]  # the session's declarations live for heavy_ttl_s
+    call("service", "need", "db", "qa:x")
+    st_out = call("status")[1]
+    assert "team (who works on what" in st_out and "resource port :8081" in st_out, st_out
+    assert "service db: running 300MB, needed by qa:x" in st_out, st_out  # the existing section stays
+
+
+@case("63 team: the workspace's .triad/team-board.md as agent | step | ETA; dev-server cwd shown as its repo")
+def _():
+    reset()
+    ws = os.path.join(TMP, "ws")
+    os.makedirs(os.path.join(ws, ".triad"), exist_ok=True)
+    with open(os.path.join(ws, ".triad", "team-board.md"), "w") as f:
+        f.write("# Team board\n\nintro | not a row\n\n| Agent | Feature / current step | Running | ETA (IST) | Updated |\n"
+                "|---|---|---|---|---|\n| dev-wms | M1 fix " + "x" * 120 + " | :8081 | 11:00 to 11:30 | 10:40 |\n")
+    fake_team(ws)
+    os.chdir(os.path.join(ws, ".triad"))
+    try:
+        out = call("team")[1]
+    finally:
+        os.chdir(TMP)
+    assert "board (.triad/team-board.md): agent | step | ETA" in out, out
+    assert re.search(r"\n    dev-wms \| M1 fix x+\.\.\. \| 11:00 to 11:30\n", out), out
+    assert "Agent |" not in out and "---" not in out and "intro" not in out, out
+    assert "(pid 700, repo wms-app)" in out, out
+    assert "board" not in call("team")[1]  # outside the workspace: no board
+    nested = os.path.join(ws, ".worktrees", "ops-x")
+    os.makedirs(os.path.join(nested, ".triad"), exist_ok=True)  # a nested .triad/ without a board
+    with open(os.path.join(ws, ".triad", "team-board.md"), "w") as f:
+        f.write("| Agent | Step |\n|---|---|\n| qa-x | verdicts |\n")  # no ETA column
+    PROBE["lsof -a -p"] = "p700\nfcwd\nn%s\n" % nested
+    os.chdir(nested)
+    try:
+        out = call("team")[1]
+    finally:
+        os.chdir(TMP)
+    assert "\n    qa-x | verdicts | \n" in out, out
+    with open(os.path.join(ws, ".triad", "team-board.md"), "w") as f:
+        f.write("| qa-y | no header row | 12:00 |\n")
+    os.chdir(ws)
+    try:
+        out = call("team")[1]
+    finally:
+        os.chdir(TMP)
+    assert "\n    qa-y | no header row | \n" in out, out
+    with open(os.path.join(ws, ".triad", "team-board.md"), "wb") as f:
+        f.write(b"| Agent | Step |\n|---|---|\n| \xff\xfe bad bytes |\n")
+    os.chdir(ws)
+    try:
+        code, out = call("team")
+    finally:
+        os.chdir(TMP)
+    assert code == 0 and "team (who works on what" in out and "resource port :8081" in out and "ERROR" not in log(), (out, log())
+    PROBE["lsof -a -p"] = "p700\nfcwd\nn%s/src\n" % os.path.join(ws, ".worktrees", "ops-y")
+    os.chdir(ws)
+    try:
+        out = call("team")[1]
+    finally:
+        os.chdir(TMP)
+    assert "(pid 700, repo .worktrees/ops-y)" in out, out
+
+
+@case("64 probes: one run per command per 10 s, shared through probes.json; a failing command gives empty output")
+def _():
+    reset()
+    runs = []
+
+    class Done:
+        stdout = "out\n"
+
+    def fake_run(argv, **kw):
+        runs.append(argv)
+        tick(4)  # the command takes 4 s: its answer is fresh from when it returns
+        if argv[0] == "missing-tool":
+            raise FileNotFoundError(argv[0])
+        return Done()
+    keep = subprocess.run
+    subprocess.run = fake_run
+    try:
+        assert REAL_PROBE(["ps", "-ax"]) == "out\n" and REAL_PROBE(["ps", "-ax"]) == "out\n"
+        tick(9)
+        REAL_PROBE(["ps", "-ax"])
+        assert len(runs) == 1, runs
+        tick(2)
+        REAL_PROBE(["ps", "-ax"])
+        assert len(runs) == 2, runs
+        assert REAL_PROBE(["missing-tool"]) == ""
+        with open(g.PROBES, "w") as f:
+            f.write("not json")
+        assert REAL_PROBE(["ps", "-ax"]) == "out\n" and len(runs) == 4, runs
+        assert os.stat(g.PROBES).st_mode & 0o077 == 0, oct(os.stat(g.PROBES).st_mode)  # ps command lines: owner only
+        tick(-5)  # a clock that went back never serves a cached answer
+        REAL_PROBE(["ps", "-ax"])
+        assert len(runs) == 5, runs
+        tick(30)
+        REAL_PROBE(["uptime"])
+        with open(g.PROBES) as f:
+            assert list(json.load(f)) == ["uptime"]  # expired entries are pruned
+        PROBE.update({"docker stats": "example-db\t1GiB / 8GiB\nexample-cache\t512MiB / 8GiB\nother\t1MiB / 8GiB\n"})
+        assert REAL_USAGE() == {"db": 1024.0, "cache": 512.0}, REAL_USAGE()  # registered services, through the probe
+    finally:
+        subprocess.run = keep
+        os.remove(g.PROBES)
 
 
 print(f"selfcheck: {len(PASSED)}/{len(PASSED)} passed ({CANDIDATE})")
